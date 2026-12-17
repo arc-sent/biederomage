@@ -35,10 +35,6 @@ class GroupLimitError(Exception):
     """Пользователь упёрся в MAX_GROUPS_PER_USER."""
 
 
-class AccountLimitError(Exception):
-    """У пользователя уже есть VK-аккаунт — второй завести нельзя."""
-
-
 def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
@@ -357,23 +353,11 @@ def get_account(account_id: int) -> sqlite3.Row | None:
         ).fetchone()
 
 
-def get_user_account(telegram_id: int) -> sqlite3.Row | None:
-    """Единственный VK-аккаунт пользователя (или None)."""
-    with _connect() as conn:
-        return conn.execute(
-            "SELECT * FROM vk_accounts WHERE telegram_id = ? ORDER BY id LIMIT 1",
-            (telegram_id,),
-        ).fetchone()
-
-
 def add_account(telegram_id: int, name: str, token: str) -> int:
-    """Завести VK-аккаунт. Бросает AccountLimitError, если он у пользователя уже есть."""
+    """Завести VK-аккаунт. Число аккаунтов не ограничено: лимит — на группы пользователя
+    (MAX_GROUPS_PER_USER суммарно по всем его аккаунтам, см. add_group)."""
     stored = crypto.encrypt(token)
     with _connect() as conn:
-        if conn.execute(
-            "SELECT 1 FROM vk_accounts WHERE telegram_id = ?", (telegram_id,)
-        ).fetchone():
-            raise AccountLimitError("У пользователя может быть только один VK-аккаунт")
         cur = conn.execute(
             "INSERT INTO vk_accounts (telegram_id, name, vk_token) VALUES (?, ?, ?)",
             (telegram_id, name, stored),

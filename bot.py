@@ -1,7 +1,7 @@
 """Автопостер: Telegram-бот настройки автоматической публикации видео из БД
 парсера в VK-группы по правилам «источник → группа».
 
-Пользователь задаёт свой VK-аккаунт (токен, только один), добавляет группы
+Пользователь задаёт свои VK-аккаунты (токены, можно несколько), добавляет группы
 и источники, а затем связывает их правилами. Дальше публикует планировщик.
 """
 
@@ -20,8 +20,8 @@ import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
 from telegram.ext import (
-    Application, CommandHandler, MessageHandler,
-    CallbackQueryHandler, ConversationHandler, filters,
+    Application, ApplicationHandlerStop, CommandHandler, MessageHandler,
+    CallbackQueryHandler, ConversationHandler, TypeHandler, filters,
     ContextTypes, PicklePersistence,
 )
 from dotenv import load_dotenv
@@ -39,6 +39,9 @@ load_dotenv()
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 MOSCOW_TZ = pytz.timezone("Europe/Moscow")
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x}
+# Белый список: кто вообще может пользоваться ботом. Админы (ADMIN_IDS) допущены всегда.
+# Пусто — ограничения нет (бот открыт всем).
+ALLOWED_IDS = {int(x) for x in os.getenv("ALLOWED_IDS", "").replace(" ", "").split(",") if x}
 ERROR_RETENTION_DAYS = int(os.getenv("ERROR_RETENTION_DAYS", "5"))
 ERROR_CLEANUP_INTERVAL_DAYS = int(os.getenv("ERROR_CLEANUP_INTERVAL_DAYS", "5"))
 ERRORS_PAGE_SIZE = 8
@@ -46,6 +49,7 @@ ERRORS_PAGE_SIZE = 8
 METRICS_HOUR = int(os.getenv("METRICS_HOUR", "23"))
 METRICS_MINUTE = int(os.getenv("METRICS_MINUTE", "50"))
 GROUPS_PAGE_SIZE = 15
+ACCOUNTS_PAGE_SIZE = 6    # по 2 ряда кнопок на аккаунт
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
@@ -91,9 +95,18 @@ def _mask_token(token: str) -> str:
     return f"{token[:6]}…{token[-4:]}"
 
 
-def _get_account(telegram_id: int):
-    """Единственный VK-аккаунт пользователя (или None, если ещё не добавлен)."""
-    return db.get_user_account(telegram_id)
+def _get_current_account(telegram_id: int, user_data: dict):
+    """Текущий аккаунт из user_data; если не выбран или удалён — первый из списка (или None)."""
+    accounts = db.get_accounts(telegram_id)
+    if not accounts:
+        return None
+    aid = user_data.get("current_account_id")
+    if aid:
+        for a in accounts:
+            if a["id"] == aid:
+                return a
+    user_data["current_account_id"] = accounts[0]["id"]
+    return accounts[0]
 
 
 # ─── /start ───────────────────────────────────────────────────────────────────
@@ -118,7 +131,7 @@ async def main_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     text = update.message.text
     telegram_id = update.effective_user.id
     db.ensure_user(telegram_id)
-    cur = _get_account(telegram_id)
+    cur = _get_current_account(telegram_id, context.user_data)
     cur_acc_id = cur["id"] if cur else None
     if text == BTN_ACCOUNTS:
         await show_accounts(update, context)
@@ -145,30 +158,62 @@ async def main_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 # ─── Аккаунт VK (токен) ──────────────────────────────────────────────────────
 
-ACCOUNT_TITLE = "Твой VK-аккаунт:"
+ACCOUNT_TITLE = "Твои VK-аккаунты:"
 
 
-def accounts_kb(telegram_id: int) -> InlineKeyboardMarkup:
-    """Карточка единственного аккаунта; кнопка «Добавить» — только пока его нет."""
-    a = _get_account(telegram_id)
-    if not a:
-        return InlineKeyboardMarkup([
-            [InlineKeyboardButton("➕ Добавить аккаунт", callback_data="acc_add")],
-        ])
-    token_hint = f" · {_mask_token(db.get_vk_token_by_account(a['id']) or '')}" if a["vk_token"] else " · (нет токена)"
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"👤 {a['name']}{token_hint}", callback_data="noop")],
-        [
+def _paginate(items: list, page: int, size: int) -> tuple[list, int, int]:
+    """(элементы страницы, номер страницы, всего страниц); номер зажимается в диапазон."""
+    pages = max(1, (len(items) + size - 1) // size)
+    page = max(0, min(page, pages - 1))
+    return items[page * size:(page + 1) * size], page, pages
+
+
+def _nav_row(prefix: str, page: int, pages: int) -> list:
+    """Ряд ⬅️ «стр/всего» ➡️ для callback_data вида <prefix>_<номер>; пусто, если страница одна."""
+    if pages <= 1:
+        return []
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️", callback_data=f"{prefix}_{page - 1}"))
+    nav.append(InlineKeyboardButton(f"{page + 1}/{pages}", callback_data="noop"))
+    if page < pages - 1:
+        nav.append(InlineKeyboardButton("➡️", callback_data=f"{prefix}_{page + 1}"))
+    return [nav]
+
+
+def accounts_kb(telegram_id: int, current_account_id: int | None = None,
+                page: int | None = None) -> InlineKeyboardMarkup:
+    """page=None — страница, на которой стоит текущий аккаунт (чтобы был виден ✅)."""
+    all_accounts = list(db.get_accounts(telegram_id))
+    if page is None:
+        idx = next((i for i, a in enumerate(all_accounts) if a["id"] == current_account_id), 0)
+        page = idx // ACCOUNTS_PAGE_SIZE
+    chunk, page, pages = _paginate(all_accounts, page, ACCOUNTS_PAGE_SIZE)
+    rows = []
+    for a in chunk:
+        is_active = a["id"] == current_account_id
+        marker = "✅ " if is_active else ""
+        token_hint = f" · {_mask_token(db.get_vk_token_by_account(a['id']) or '')}" if a["vk_token"] else " · (нет токена)"
+        rows.append([InlineKeyboardButton(f"{marker}👤 {a['name']}{token_hint}", callback_data="noop")])
+        btn_row = []
+        if not is_active:
+            btn_row.append(InlineKeyboardButton("→ Перейти", callback_data=f"acc_switch_{a['id']}"))
+        btn_row += [
             InlineKeyboardButton("✏️", callback_data=f"acc_rename_{a['id']}"),
             InlineKeyboardButton("🔑 Токен", callback_data=f"acc_token_{a['id']}"),
             InlineKeyboardButton("🗑", callback_data=f"acc_del_{a['id']}"),
-        ],
-    ])
+        ]
+        rows.append(btn_row)
+    rows += _nav_row("acc_page", page, pages)
+    rows.append([InlineKeyboardButton("➕ Добавить аккаунт", callback_data="acc_add")])
+    return InlineKeyboardMarkup(rows)
 
 
 async def show_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    telegram_id = update.effective_user.id
+    cur = _get_current_account(telegram_id, context.user_data)
     await update.message.reply_text(
-        ACCOUNT_TITLE, reply_markup=accounts_kb(update.effective_user.id)
+        ACCOUNT_TITLE, reply_markup=accounts_kb(telegram_id, cur["id"] if cur else None)
     )
 
 
@@ -197,15 +242,29 @@ async def acc_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         await query.answer()
         return ConversationHandler.END
 
+    if data.startswith("acc_page_"):
+        await query.answer()
+        cur = _get_current_account(telegram_id, context.user_data)
+        await query.edit_message_text(
+            ACCOUNT_TITLE,
+            reply_markup=accounts_kb(telegram_id, cur["id"] if cur else None,
+                                     int(data.rsplit("_", 1)[1])),
+        )
+        return ConversationHandler.END
+
+    if data.startswith("acc_switch_"):
+        aid = int(data.rsplit("_", 1)[1])
+        account = db.get_account(aid)
+        if not account or account["telegram_id"] != telegram_id:
+            await query.answer("Аккаунт не найден", show_alert=True)
+            return ConversationHandler.END
+        context.user_data["current_account_id"] = aid
+        await query.answer("✅ Аккаунт переключён")
+        await query.edit_message_text(ACCOUNT_TITLE, reply_markup=accounts_kb(telegram_id, aid))
+        return ConversationHandler.END
+
     if data == "acc_add":
         await query.answer()
-        if _get_account(telegram_id):
-            await query.edit_message_text(
-                "❌ Можно добавить только один VK-аккаунт. Чтобы сменить его, "
-                "обнови токен (🔑 Токен) или удали текущий.\n\n" + ACCOUNT_TITLE,
-                reply_markup=accounts_kb(telegram_id),
-            )
-            return ConversationHandler.END
         await query.edit_message_text("Введи название аккаунта (например «Основной» или «Клиент Иванов»):")
         return ACC_NAME
 
@@ -233,8 +292,14 @@ async def acc_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
             )
             return ConversationHandler.END
         await query.answer("Удалено")
+        # Если удалили текущий — сбрасываем, _get_current_account выберет первый доступный.
+        if context.user_data.get("current_account_id") == aid:
+            context.user_data.pop("current_account_id", None)
         db.delete_account(aid)
-        await query.edit_message_text(ACCOUNT_TITLE, reply_markup=accounts_kb(telegram_id))
+        cur = _get_current_account(telegram_id, context.user_data)
+        await query.edit_message_text(
+            ACCOUNT_TITLE, reply_markup=accounts_kb(telegram_id, cur["id"] if cur else None)
+        )
         return ConversationHandler.END
 
     await query.answer()
@@ -261,17 +326,11 @@ async def acc_token(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         return ACC_TOKEN
     telegram_id = update.effective_user.id
     name = context.user_data.pop("acc_new_name", "Аккаунт")
-    try:
-        db.add_account(telegram_id, name, token)
-    except db.AccountLimitError:
-        await update.message.reply_text(
-            "❌ VK-аккаунт уже добавлен — второй завести нельзя.\n\n" + ACCOUNT_TITLE,
-            reply_markup=accounts_kb(telegram_id),
-        )
-        return ConversationHandler.END
+    db.add_account(telegram_id, name, token)
+    cur = _get_current_account(telegram_id, context.user_data)
     await update.message.reply_text(
         f"✅ Аккаунт «{name}» добавлен.\n\n" + ACCOUNT_TITLE,
-        reply_markup=accounts_kb(telegram_id),
+        reply_markup=accounts_kb(telegram_id, cur["id"] if cur else None),
     )
     return ConversationHandler.END
 
@@ -287,7 +346,7 @@ async def acc_rename(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     tid = update.effective_user.id
     await update.message.reply_text(
         "✅ Переименовано.\n\n" + ACCOUNT_TITLE,
-        reply_markup=accounts_kb(tid),
+        reply_markup=accounts_kb(tid, context.user_data.get("current_account_id")),
     )
     return ConversationHandler.END
 
@@ -306,7 +365,7 @@ async def acc_change_token(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     tid = update.effective_user.id
     await update.message.reply_text(
         "✅ Токен обновлён.\n\n" + ACCOUNT_TITLE,
-        reply_markup=accounts_kb(tid),
+        reply_markup=accounts_kb(tid, context.user_data.get("current_account_id")),
     )
     return ConversationHandler.END
 
@@ -434,7 +493,7 @@ def _group_limit_text() -> str:
 
 async def cmd_groups(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     db.ensure_user(update.effective_user.id)
-    cur = _get_account(update.effective_user.id)
+    cur = _get_current_account(update.effective_user.id, context.user_data)
     await update.message.reply_text(
         "Твои группы VK:", reply_markup=groups_kb(update.effective_user.id, cur["id"] if cur else None)
     )
@@ -452,7 +511,7 @@ async def groups_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
 
     if data == "g_add":
         await query.answer()
-        cur = _get_account(telegram_id)
+        cur = _get_current_account(telegram_id, context.user_data)
         if not cur:
             await query.edit_message_text(
                 f"Сначала добавь хотя бы один VK-аккаунт ({BTN_ACCOUNTS})."
@@ -475,7 +534,7 @@ async def groups_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
     if data.startswith("g_page_"):
         await query.answer()
         page = int(data.rsplit("_", 1)[1])
-        cur = _get_account(telegram_id)
+        cur = _get_current_account(telegram_id, context.user_data)
         await query.edit_message_text(
             "Твои группы VK:",
             reply_markup=groups_kb(telegram_id, cur["id"] if cur else None, page),
@@ -485,7 +544,7 @@ async def groups_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
     if data.startswith("g_del_"):
         await query.answer("Удалено")
         db.delete_group(int(data.rsplit("_", 1)[1]))
-        cur = _get_account(telegram_id)
+        cur = _get_current_account(telegram_id, context.user_data)
         await query.edit_message_text(
             "Твои группы VK:",
             reply_markup=groups_kb(telegram_id, cur["id"] if cur else None),
@@ -569,7 +628,7 @@ async def groups_add_name(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 async def groups_rename(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     telegram_id = update.effective_user.id
-    cur = _get_account(telegram_id)
+    cur = _get_current_account(telegram_id, context.user_data)
     db.rename_group(context.user_data["rename_group_id"], update.message.text.strip())
     await update.message.reply_text(
         "✅ Переименовано.\n\nТвои группы VK:",
@@ -601,7 +660,7 @@ def sources_kb(telegram_id: int, account_id: int | None = None) -> InlineKeyboar
 
 async def cmd_sources(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     db.ensure_user(update.effective_user.id)
-    cur = _get_account(update.effective_user.id)
+    cur = _get_current_account(update.effective_user.id, context.user_data)
     await update.message.reply_text(
         "Твои источники:", reply_markup=sources_kb(update.effective_user.id, cur["id"] if cur else None)
     )
@@ -617,7 +676,7 @@ async def sources_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return ConversationHandler.END
     if data == "src_add":
         await query.answer()
-        cur = _get_account(telegram_id)
+        cur = _get_current_account(telegram_id, context.user_data)
         if not cur:
             await query.edit_message_text(
                 f"Сначала добавь хотя бы один VK-аккаунт ({BTN_ACCOUNTS})."
@@ -629,7 +688,7 @@ async def sources_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if data.startswith("src_del_"):
         await query.answer("Удалено")
         db.delete_source(int(data.rsplit("_", 1)[1]))
-        cur = _get_account(telegram_id)
+        cur = _get_current_account(telegram_id, context.user_data)
         await query.edit_message_text(
             "Твои источники:",
             reply_markup=sources_kb(telegram_id, cur["id"] if cur else None),
@@ -637,7 +696,7 @@ async def sources_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return ConversationHandler.END
     if data.startswith("src_refresh_"):
         await query.answer("Обновляю…")
-        cur = _get_account(telegram_id)
+        cur = _get_current_account(telegram_id, context.user_data)
         await _refresh_source(query, int(data.rsplit("_", 1)[1]), cur["id"] if cur else None)
         return ConversationHandler.END
     if data.startswith("src_start_"):
@@ -677,7 +736,7 @@ async def sources_start_save(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if sid is None:
         return ConversationHandler.END
     db.set_source_parse_start(sid, start)
-    cur = _get_account(update.effective_user.id)
+    cur = _get_current_account(update.effective_user.id, context.user_data)
     await update.message.reply_text(
         f"✅ Старт парсинга: {start}. Применится при следующем обновлении.\n\n"
         "Твои источники:",
@@ -892,7 +951,7 @@ async def _plan_and_notify(query, context, rule_id: int) -> None:
 
 async def cmd_rules(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     db.ensure_user(update.effective_user.id)
-    cur = _get_account(update.effective_user.id)
+    cur = _get_current_account(update.effective_user.id, context.user_data)
     await update.message.reply_text(
         "Твои правила публикации:", reply_markup=rules_kb(update.effective_user.id, cur["id"] if cur else None)
     )
@@ -904,7 +963,7 @@ async def rules_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     data = query.data
     telegram_id = update.effective_user.id
 
-    cur_acc = _get_account(telegram_id)
+    cur_acc = _get_current_account(telegram_id, context.user_data)
     cur_acc_id = cur_acc["id"] if cur_acc else None
 
     if data == "rule_list":
@@ -1259,7 +1318,7 @@ async def templates_body(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     telegram_id = update.effective_user.id
     db.ensure_user(telegram_id)
-    cur = _get_account(telegram_id)
+    cur = _get_current_account(telegram_id, context.user_data)
     cur_acc_id = cur["id"] if cur else None
     rules = db.get_rules(telegram_id, account_id=cur_acc_id)
     if not rules:
@@ -1311,8 +1370,8 @@ def _stats_period_bounds(period: str) -> tuple[int, int]:
     return start_ts, end_ts
 
 
-def _build_stats_text(telegram_id: int, period: str) -> str:
-    cur = _get_account(telegram_id)
+def _build_stats_text(telegram_id: int, period: str, user_data: dict) -> str:
+    cur = _get_current_account(telegram_id, user_data)
     cur_acc_id = cur["id"] if cur else None
     rules = db.get_rules(telegram_id, account_id=cur_acc_id)
     if not rules:
@@ -1444,7 +1503,7 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     telegram_id = update.effective_user.id
     db.ensure_user(telegram_id)
     period = "today"
-    text = _build_stats_text(telegram_id, period)
+    text = _build_stats_text(telegram_id, period, context.user_data)
     await update.message.reply_text(text, reply_markup=_stats_keyboard(period))
 
 
@@ -1456,7 +1515,7 @@ async def stats_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
     telegram_id = query.from_user.id
     db.ensure_user(telegram_id)
-    text = _build_stats_text(telegram_id, period)
+    text = _build_stats_text(telegram_id, period, context.user_data)
     await query.edit_message_text(text, reply_markup=_stats_keyboard(period))
 
 
@@ -1565,6 +1624,22 @@ async def process_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 def _is_admin(telegram_id: int) -> bool:
     return telegram_id in ADMIN_IDS
+
+
+def _is_allowed(telegram_id: int | None) -> bool:
+    """Пускать ли пользователя в бота: белый список пуст — всех, иначе ALLOWED_IDS + админов."""
+    if not ALLOWED_IDS:
+        return True
+    return telegram_id is not None and (telegram_id in ALLOWED_IDS or telegram_id in ADMIN_IDS)
+
+
+async def access_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Первым в цепочке: чужие апдейты молча отбрасываются, остальные обработчики их не видят."""
+    user = update.effective_user
+    if _is_allowed(user.id if user else None):
+        return
+    logger.info("Доступ закрыт для telegram_id=%s", user.id if user else None)
+    raise ApplicationHandlerStop
 
 
 def _fmt_ts(epoch: int) -> str:
@@ -1863,7 +1938,7 @@ def main() -> None:
 
     accounts_conv = ConversationHandler(
         entry_points=[
-            CallbackQueryHandler(acc_button, pattern=r"^(acc_add|acc_rename_|acc_token_|acc_del_|noop$)"),
+            CallbackQueryHandler(acc_button, pattern=r"^(acc_add|acc_rename_|acc_token_|acc_del_|acc_switch_|acc_page_\d+|noop$)"),
         ],
         states={
             ACC_NAME:         [MessageHandler(filters.TEXT & ~filters.COMMAND, acc_name)],
@@ -1936,6 +2011,9 @@ def main() -> None:
         persistent=False,
         allow_reentry=True,
     )
+
+    # Группа -1 выполняется раньше основной (0): доступ проверяется до любых команд и кнопок.
+    app.add_handler(TypeHandler(Update, access_gate), group=-1)
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("status", cmd_status))

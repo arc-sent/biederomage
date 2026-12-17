@@ -20,27 +20,43 @@ def _setup_user():
 def test_add_and_get_account():
     _setup_user()
     aid = db.add_account(TID, "Основной", TOKEN)
-    acc = db.get_user_account(TID)
-    assert acc["id"] == aid
-    assert acc["name"] == "Основной"
+    accounts = db.get_accounts(TID)
+    assert [a["id"] for a in accounts] == [aid]
+    assert accounts[0]["name"] == "Основной"
 
 
-def test_second_account_rejected():
-    """У пользователя может быть только один VK-аккаунт."""
+def test_multiple_accounts_allowed():
+    """Мультиаккаунт: у пользователя может быть несколько VK-аккаунтов."""
     _setup_user()
-    db.add_account(TID, "Основной", TOKEN)
-    with pytest.raises(db.AccountLimitError):
-        db.add_account(TID, "Второй", TOKEN)
-    assert len(db.get_accounts(TID)) == 1
+    a1 = db.add_account(TID, "Основной", TOKEN)
+    a2 = db.add_account(TID, "Второй", TOKEN)
+    assert [a["id"] for a in db.get_accounts(TID)] == [a1, a2]
 
 
 def test_account_can_be_added_again_after_delete():
     _setup_user()
     aid = db.add_account(TID, "Старый", TOKEN)
     db.delete_account(aid)
-    assert db.get_user_account(TID) is None
+    assert db.get_accounts(TID) == []
     db.add_account(TID, "Новый", TOKEN)
-    assert db.get_user_account(TID)["name"] == "Новый"
+    assert db.get_accounts(TID)[0]["name"] == "Новый"
+
+
+def test_group_limit_is_total_across_accounts():
+    """Лимит MAX_GROUPS_PER_USER считается по пользователю, а не по каждому аккаунту."""
+    _setup_user()
+    a1 = db.add_account(TID, "A1", TOKEN)
+    a2 = db.add_account(TID, "A2", TOKEN)
+    half = db.MAX_GROUPS_PER_USER // 2
+    for i in range(half):
+        db.add_group(TID, vk_group_id=1000 + i, name=f"g{i}", account_id=a1)
+    for i in range(half, db.MAX_GROUPS_PER_USER):
+        db.add_group(TID, vk_group_id=1000 + i, name=f"g{i}", account_id=a2)
+    assert db.count_groups(TID) == db.MAX_GROUPS_PER_USER
+    with pytest.raises(db.GroupLimitError):
+        db.add_group(TID, vk_group_id=9999, name="extra", account_id=a1)
+    with pytest.raises(db.GroupLimitError):
+        db.add_group(TID, vk_group_id=9998, name="extra2", account_id=a2)
 
 
 def test_get_account():
