@@ -1,5 +1,5 @@
-"""Автопостер: Telegram-бот настройки автоматической публикации видео из БД
-парсера в VK-группы по правилам «источник → группа».
+"""Автопостер: Telegram-бот настройки автоматической публикации видео из
+TikTok и YouTube в VK-группы по правилам «источник → группа».
 
 Пользователь задаёт свои VK-аккаунты (токены, можно несколько), добавляет группы
 и источники, а затем связывает их правилами. Дальше публикует планировщик.
@@ -14,11 +14,11 @@ from io import BytesIO
 from datetime import datetime, timedelta, time as dtime
 
 import pytz
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-import matplotlib.dates as mdates
+# matplotlib (и numpy под ним) импортируется лениво — в функциях графиков через
+# metrics._plt(): если библиотека не загрузится (как с numpy под x86-64-v2 на CPU сервера),
+# сломаются только графики, а не запуск бота и публикация.
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
+from telegram import MenuButtonWebApp, WebAppInfo
 from telegram.ext import (
     Application, ApplicationHandlerStop, CommandHandler, MessageHandler,
     CallbackQueryHandler, ConversationHandler, TypeHandler, filters,
@@ -28,20 +28,34 @@ from dotenv import load_dotenv
 
 import db
 import scheduler
+import subscriptions
+import webapp_server
 import account_source
 import video_processor
 import metrics
+import banner
 from vk import resolve_screen_name, fetch_group_name
-from source_reader import check_source, fetch_candidates, SourceError
+from source_reader import fetch_candidates, SourceError
 
 load_dotenv()
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 MOSCOW_TZ = pytz.timezone("Europe/Moscow")
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x}
+scheduler.ADMIN_IDS = ADMIN_IDS   # scheduler импортирован до load_dotenv — отдаём ему тот же набор
+# Владелец: панель, /users и /grant видит только он. Должен быть и в ADMIN_IDS.
+scheduler.OWNER_ID = int(os.getenv("OWNER_ID", "").strip() or scheduler.OWNER_ID)
 # Белый список: кто вообще может пользоваться ботом. Админы (ADMIN_IDS) допущены всегда.
-# Пусто — ограничения нет (бот открыт всем).
-ALLOWED_IDS = {int(x) for x in os.getenv("ALLOWED_IDS", "").replace(" ", "").split(",") if x}
+# Пусто — только админы: забытая настройка не должна открывать бота всему Telegram.
+# Осознанно открыть всем — ALLOWED_IDS=*.
+_ALLOWED_RAW = os.getenv("ALLOWED_IDS", "").replace(" ", "")
+ALLOW_EVERYONE = _ALLOWED_RAW == "*"
+ALLOWED_IDS = set() if ALLOW_EVERYONE else {int(x) for x in _ALLOWED_RAW.split(",") if x}
+# Мини-аппа админа (webapp_server.py): внешний https-адрес. Не задан — сервер не запускается.
+WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip().rstrip("/")
+WEBAPP_HOST = os.getenv("WEBAPP_HOST", "127.0.0.1")
+WEBAPP_PORT = int(os.getenv("WEBAPP_PORT", "8080"))
+MAX_VIDEOS_PER_DAY = 50   # на правило: опечатка в 9 цифр вешала раскладку плана
 ERROR_RETENTION_DAYS = int(os.getenv("ERROR_RETENTION_DAYS", "5"))
 ERROR_CLEANUP_INTERVAL_DAYS = int(os.getenv("ERROR_CLEANUP_INTERVAL_DAYS", "5"))
 ERRORS_PAGE_SIZE = 8
@@ -49,11 +63,24 @@ ERRORS_PAGE_SIZE = 8
 METRICS_HOUR = int(os.getenv("METRICS_HOUR", "23"))
 METRICS_MINUTE = int(os.getenv("METRICS_MINUTE", "50"))
 GROUPS_PAGE_SIZE = 15
-ACCOUNTS_PAGE_SIZE = 6    # по 2 ряда кнопок на аккаунт
+# Telegram: не больше 100 кнопок в сообщении, иначе правка/отправка клавиатуры падает
+# и список «не переключается». Размер страницы × кнопок на элемент держим << 100.
+ACCOUNTS_PAGE_SIZE = 6    # 5 кнопок на аккаунт
+SOURCES_PAGE_SIZE = 8     # до 4 кнопок на источник
+RULES_PAGE_SIZE = 15      # 1 кнопка на правило / источник в выборе
 
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
-)
+
+class _RedactingFormatter(logging.Formatter):
+    """Вырезает токены и пароли прокси из всего, что пишется в лог, включая traceback."""
+
+    def format(self, record):
+        return db.sanitize(super().format(record))
+
+
+_log_handler = logging.StreamHandler()
+_log_handler.setFormatter(
+    _RedactingFormatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
+logging.basicConfig(level=logging.INFO, handlers=[_log_handler])
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
@@ -61,7 +88,7 @@ logger = logging.getLogger(__name__)
 # ─── Состояния разговоров ─────────────────────────────────────────────────────
 ACC_NAME, ACC_TOKEN, ACC_RENAME, ACC_CHANGE_TOKEN = range(10, 14)
 G_ADD_ID, G_ADD_CONFIRM, G_ADD_NAME, G_RENAME = range(20, 24)
-SRC_NAME, SRC_TYPE, SRC_ACCOUNT, SRC_PATH, SRC_USER, SRC_START = range(30, 36)
+SRC_NAME, SRC_TYPE, SRC_ACCOUNT, SRC_START = range(30, 34)
 RULE_EDIT_VALUE = 40
 RULE_DESC_PICK = 41
 T_TITLE, T_BODY = range(50, 52)
@@ -76,8 +103,9 @@ BTN_STATS = "📈 Статистика"
 BTN_TEMPLATES = "📝 Описания"
 BTN_PROCESS = "⚙️ Обработка"
 BTN_METRICS = "📊 Метрика"
+BTN_USERS = "🎫 Пользователи"
 MENU_BUTTON_TEXTS = [BTN_ACCOUNTS, BTN_GROUPS, BTN_SOURCES, BTN_RULES, BTN_STATUS,
-                     BTN_STATS, BTN_TEMPLATES, BTN_PROCESS, BTN_METRICS]
+                     BTN_STATS, BTN_TEMPLATES, BTN_PROCESS, BTN_METRICS, BTN_USERS]
 
 
 def main_keyboard(telegram_id: int | None = None) -> ReplyKeyboardMarkup:
@@ -86,6 +114,8 @@ def main_keyboard(telegram_id: int | None = None) -> ReplyKeyboardMarkup:
             [BTN_STATUS, BTN_STATS], [BTN_TEMPLATES]]
     if telegram_id is not None and _is_admin(telegram_id):
         rows.append([BTN_PROCESS, BTN_METRICS])
+    if telegram_id is not None and scheduler.is_owner(telegram_id):
+        rows.append([BTN_USERS])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 
@@ -114,11 +144,11 @@ def _get_current_account(telegram_id: int, user_data: dict):
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     db.ensure_user(update.effective_user.id)
     await update.message.reply_text(
-        "Привет! Я сам публикую видео из базы парсера в твои VK-группы по расписанию.\n\n"
+        "Привет! Я сам публикую видео из TikTok и YouTube в твои VK-группы по расписанию.\n\n"
         "Как настроить:\n"
         f"1. {BTN_ACCOUNTS} — добавь свой VK-аккаунт (токен).\n"
         f"2. {BTN_GROUPS} — добавь целевые группы VK.\n"
-        f"3. {BTN_SOURCES} — добавь источники (базы парсера со ссылками).\n"
+        f"3. {BTN_SOURCES} — добавь источники (TikTok-аккаунты и YouTube-каналы).\n"
         f"4. {BTN_RULES} — свяжи источник с группой и настрой расписание.\n\n"
         "Дальше публикация идёт автоматически.",
         reply_markup=main_keyboard(update.effective_user.id),
@@ -154,6 +184,8 @@ async def main_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await cmd_process(update, context)
     elif text == BTN_METRICS:
         await cmd_metrics(update, context)
+    elif text == BTN_USERS:
+        await cmd_users(update, context)
 
 
 # ─── Аккаунт VK (токен) ──────────────────────────────────────────────────────
@@ -316,6 +348,15 @@ async def acc_name(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     return ACC_TOKEN
 
 
+async def _forget_secret_message(update: Update) -> str:
+    """Удалить из чата сообщение с токеном. Вернуть предупреждение, если не вышло."""
+    try:
+        await update.message.delete()
+        return ""
+    except Exception:
+        return "\n⚠️ Не смог удалить сообщение с токеном — удали его сам."
+
+
 async def acc_token(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     token = update.message.text.strip()
     if token in MENU_BUTTON_TEXTS:
@@ -327,9 +368,10 @@ async def acc_token(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     telegram_id = update.effective_user.id
     name = context.user_data.pop("acc_new_name", "Аккаунт")
     db.add_account(telegram_id, name, token)
+    note = await _forget_secret_message(update)
     cur = _get_current_account(telegram_id, context.user_data)
-    await update.message.reply_text(
-        f"✅ Аккаунт «{name}» добавлен.\n\n" + ACCOUNT_TITLE,
+    await update.effective_chat.send_message(
+        f"✅ Аккаунт «{name}» добавлен.{note}\n\n" + ACCOUNT_TITLE,
         reply_markup=accounts_kb(telegram_id, cur["id"] if cur else None),
     )
     return ConversationHandler.END
@@ -362,9 +404,10 @@ async def acc_change_token(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     aid = context.user_data.pop("acc_edit_id", None)
     if aid:
         db.update_account_token(aid, token)
+    note = await _forget_secret_message(update)
     tid = update.effective_user.id
-    await update.message.reply_text(
-        "✅ Токен обновлён.\n\n" + ACCOUNT_TITLE,
+    await update.effective_chat.send_message(
+        f"✅ Токен обновлён.{note}\n\n" + ACCOUNT_TITLE,
         reply_markup=accounts_kb(tid, context.user_data.get("current_account_id")),
     )
     return ConversationHandler.END
@@ -400,7 +443,7 @@ def resolve_vk_group(vk_token: str | None, text: str) -> tuple[int | None, str |
         return gid, fetch_group_name(vk_token, gid) if vk_token else None, None
     if not vk_token:
         return None, None, (
-            f"Для добавления по короткой ссылке нужен токен аккаунта. "
+            "Для добавления по короткой ссылке нужен токен аккаунта. "
             "Либо пришли ссылку вида vk.com/club123."
         )
     obj = resolve_screen_name(vk_token, raw)
@@ -443,13 +486,7 @@ def _rule_group_picker_kb(groups: list, page: int = 0) -> InlineKeyboardMarkup:
     page = max(0, min(page, pages - 1))
     rows = [[InlineKeyboardButton(f"{g['name']} (id {g['vk_group_id']})",
                                   callback_data=f"rule_grp_{g['id']}")] for g in groups[page * GROUPS_PAGE_SIZE:(page + 1) * GROUPS_PAGE_SIZE]]
-    nav = []
-    if page > 0:
-        nav.append(InlineKeyboardButton("⬅️", callback_data=f"rule_gpg_{page - 1}"))
-    if page < pages - 1:
-        nav.append(InlineKeyboardButton("➡️", callback_data=f"rule_gpg_{page + 1}"))
-    if nav:
-        rows.append(nav)
+    rows += _nav_row("rule_gpg", page, pages)
     return InlineKeyboardMarkup(rows)
 
 
@@ -486,8 +523,8 @@ def build_desc_picker_kb(telegram_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-def _group_limit_text() -> str:
-    return (f"❌ Достигнут лимит: не больше {db.MAX_GROUPS_PER_USER} групп на пользователя. "
+def _group_limit_text(telegram_id: int) -> str:
+    return (f"❌ Достигнут лимит: не больше {db.group_limit(telegram_id)} групп. "
             "Удали ненужную группу, чтобы добавить новую.")
 
 
@@ -517,14 +554,13 @@ async def groups_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
                 f"Сначала добавь хотя бы один VK-аккаунт ({BTN_ACCOUNTS})."
             )
             return ConversationHandler.END
-        if db.count_groups(telegram_id) >= db.MAX_GROUPS_PER_USER:
+        if db.count_groups(telegram_id) >= db.group_limit(telegram_id):
             await query.edit_message_text(
-                _group_limit_text() + "\n\nТвои группы VK:",
+                _group_limit_text(telegram_id) + "\n\nТвои группы VK:",
                 reply_markup=groups_kb(telegram_id, cur["id"]),
             )
             return ConversationHandler.END
         context.user_data["pending_account_id"] = cur["id"]
-        context.user_data["pending_account_token"] = db.get_vk_token_by_account(cur["id"])
         await query.edit_message_text(
             "Пришли ссылку на сообщество VK:\n"
             "• vk.com/club123456\n• vk.com/public123456\n• vk.com/my_group"
@@ -562,7 +598,9 @@ async def groups_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
 
 
 async def groups_add_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    vk_token = context.user_data.get("pending_account_token")
+    # Токен берём из БД, а не из user_data: тот сохраняется в bot_state.pickle открытым.
+    account_id = context.user_data.get("pending_account_id")
+    vk_token = db.get_vk_token_by_account(account_id) if account_id else None
     loop = asyncio.get_running_loop()
     group_id, name, error = await loop.run_in_executor(
         None, resolve_vk_group, vk_token, update.message.text
@@ -594,7 +632,7 @@ async def groups_add_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE)
                          context.user_data["pending_group_name"], account_id)
         except db.GroupLimitError:
             await query.edit_message_text(
-                _group_limit_text() + "\n\nТвои группы VK:",
+                _group_limit_text(telegram_id) + "\n\nТвои группы VK:",
                 reply_markup=groups_kb(telegram_id, account_id),
             )
             return ConversationHandler.END
@@ -615,7 +653,7 @@ async def groups_add_name(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                      update.message.text.strip(), account_id)
     except db.GroupLimitError:
         await update.message.reply_text(
-            _group_limit_text() + "\n\nТвои группы VK:",
+            _group_limit_text(telegram_id) + "\n\nТвои группы VK:",
             reply_markup=groups_kb(telegram_id, account_id),
         )
         return ConversationHandler.END
@@ -639,11 +677,31 @@ async def groups_rename(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
 
 # ─── Источники ────────────────────────────────────────────────────────────────
 
-def sources_kb(telegram_id: int, account_id: int | None = None) -> InlineKeyboardMarkup:
+def _too_long_note(res: dict) -> str:
+    """Пометка, сколько полноценных роликов YouTube не взято из-за лимита длительности."""
+    n = res.get("too_long") or 0
+    return (f"\n⏭ Пропущено длиннее лимита (YOUTUBE_VIDEO_MAX_DURATION): {n}."
+            if n else "")
+
+
+# Значок источника-аккаунта по платформе.
+SOURCE_ICONS = {"tiktok": "🎵", "youtube": "▶️", "youtube_videos": "📺"}
+
+
+def _source_platform(s) -> str:
+    """Платформа источника-аккаунта (tiktok/youtube); до миграции колонки нет — TikTok."""
+    return (s["platform"] if "platform" in s.keys() else None) or "tiktok"
+
+
+def sources_kb(telegram_id: int, account_id: int | None = None,
+               page: int = 0) -> InlineKeyboardMarkup:
+    chunk, page, pages = _paginate(
+        list(db.get_sources(telegram_id, for_account_id=account_id)), page, SOURCES_PAGE_SIZE)
     rows = []
-    for s in db.get_sources(telegram_id, for_account_id=account_id):
+    for s in chunk:
         if s["kind"] == "account":
-            label = f"🎵 {s['name']} (@{s['account']})"
+            icon = SOURCE_ICONS.get(_source_platform(s), "🎵")
+            label = f"{icon} {s['name']} (@{s['account']})"
         else:
             label = f"🗄 {s['name']}" + (f" · @{s['username']}" if s["username"] else "")
         rows.append([InlineKeyboardButton(label, callback_data="noop")])
@@ -654,6 +712,7 @@ def sources_kb(telegram_id: int, account_id: int | None = None) -> InlineKeyboar
             btn_row.append(InlineKeyboardButton(f"⚙️ Старт: {start}", callback_data=f"src_start_{s['id']}"))
         btn_row.append(InlineKeyboardButton("🗑 Удалить", callback_data=f"src_del_{s['id']}"))
         rows.append(btn_row)
+    rows += _nav_row("src_page", page, pages)
     rows.append([InlineKeyboardButton("➕ Добавить источник", callback_data="src_add")])
     return InlineKeyboardMarkup(rows)
 
@@ -673,6 +732,15 @@ async def sources_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     telegram_id = update.effective_user.id
     if data == "noop":
         await query.answer()
+        return ConversationHandler.END
+    if data.startswith("src_page_"):
+        await query.answer()
+        cur = _get_current_account(telegram_id, context.user_data)
+        await query.edit_message_text(
+            "Твои источники:",
+            reply_markup=sources_kb(telegram_id, cur["id"] if cur else None,
+                                    int(data.rsplit("_", 1)[1])),
+        )
         return ConversationHandler.END
     if data == "src_add":
         await query.answer()
@@ -708,9 +776,11 @@ async def sources_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await query.answer()
         context.user_data["src_start_id"] = sid
         cur_start = s["parse_start"] if "parse_start" in s.keys() else 1
+        # Резервный embed-парсер есть только у TikTok.
         embed_note = (
             "\n\n⚠️ Резервный embed-парсер отдаёт лишь последние ~10-30 роликов, "
             "поэтому большой старт сработает только пока yt-dlp читает аккаунт."
+            if _source_platform(s) == "tiktok" else ""
         )
         await query.edit_message_text(
             f"С какого ролика начинать парсинг @{s['account']}?\n\n"
@@ -756,11 +826,15 @@ async def _refresh_source(query, source_id: int, account_id: int | None = None) 
     try:
         res = await loop.run_in_executor(
             None, account_source.refresh_account, s["account"], path,
-            account_source.PARSE_LIMIT, start,
+            account_source.PARSE_LIMIT, start, _source_platform(s),
         )
         note = f"✅ @{res['username']}: всего {res['total']}, новых {res['added']} (старт {start})."
+        note += _too_long_note(res)
     except Exception as exc:
-        note = f"❌ Не удалось спарсить @{s['account']}:\n{exc}"
+        scheduler._record_error(s["telegram_id"], exc, stage="парсинг источника",
+                                platform=_source_platform(s))
+        note = (f"❌ Не удалось спарсить @{s['account']}. Проверь ник или попробуй позже."
+                + _user_error_text(s["telegram_id"], exc))
     await query.message.reply_text(note)
     await query.message.reply_text("Твои источники:", reply_markup=sources_kb(s["telegram_id"], account_id))
 
@@ -769,7 +843,9 @@ async def sources_name(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     context.user_data["src_name"] = update.message.text.strip()
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("🎵 TikTok-аккаунт (бот парсит сам)", callback_data="src_type_account")],
-        [InlineKeyboardButton("🗄 Готовая база парсера (файл .db)", callback_data="src_type_db")],
+        [InlineKeyboardButton("▶️ YouTube-канал, шортсы (бот парсит сам)", callback_data="src_type_youtube")],
+        [InlineKeyboardButton("📺 YouTube-канал, обычные видео (бот парсит сам)",
+                              callback_data="src_type_ytvideos")],
     ])
     await update.message.reply_text("Какой это источник?", reply_markup=kb)
     return SRC_TYPE
@@ -778,31 +854,45 @@ async def sources_name(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
 async def sources_type(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
     await query.answer()
-    if query.data == "src_type_account":
+    if query.data == "src_type_ytvideos":
+        context.user_data["src_platform"] = "youtube_videos"
         await query.edit_message_text(
-            "Пришли ссылку или @ник TikTok-аккаунта, который парсить.\n"
-            "Например: https://www.tiktok.com/@batek.official или @batek.official"
+            "Пришли ссылку или @handle YouTube-канала — бот будет брать его обычные "
+            "ролики (вкладка «Видео»), не шортсы.\n"
+            "Например: https://www.youtube.com/@smexoshorts или @smexoshorts\n\n"
+            "Публикуются обычным видео VK. Длительность не ограничена — лимит "
+            "включается только переменной YOUTUBE_VIDEO_MAX_DURATION (секунды)."
         )
         return SRC_ACCOUNT
+    if query.data == "src_type_youtube":
+        context.user_data["src_platform"] = "youtube"
+        await query.edit_message_text(
+            "Пришли ссылку или @handle YouTube-канала — бот будет брать его шортсы.\n"
+            "Например: https://www.youtube.com/@smexoshorts или @smexoshorts"
+        )
+        return SRC_ACCOUNT
+    context.user_data["src_platform"] = "tiktok"
     await query.edit_message_text(
-        "Пришли путь к базе парсера (SQLite-файл со ссылками),\n"
-        "например: C:\\Users\\...\\batek.official.db"
+        "Пришли ссылку или @ник TikTok-аккаунта, который парсить.\n"
+        "Например: https://www.tiktok.com/@batek.official или @batek.official"
     )
-    return SRC_PATH
+    return SRC_ACCOUNT
 
 
 async def sources_account(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     raw = update.message.text.strip()
+    platform = context.user_data.get("src_platform", "tiktok")
     try:
-        username, _ = account_source.normalize(raw)
+        username, _ = account_source.normalize(raw, platform)
     except ValueError as e:
-        await update.message.reply_text(f"❌ {e}\nПришли корректную ссылку/ник или /cancel.")
+        await update.message.reply_text(f"❌ {db.sanitize(str(e))}\nПришли корректную ссылку/ник или /cancel.")
         return SRC_ACCOUNT
 
     telegram_id = update.effective_user.id
     account_id = context.user_data.get("src_account_id")
     sid = db.add_source(telegram_id, context.user_data["src_name"], "", None,
-                        kind="account", account=username, account_id=account_id)
+                        kind="account", account=username, account_id=account_id,
+                        platform=platform)
     path = account_source.source_db_path(sid)
     db.set_source_db_path(sid, path)
 
@@ -811,12 +901,15 @@ async def sources_account(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     try:
         res = await loop.run_in_executor(
             None, account_source.refresh_account, username, path,
-            account_source.PARSE_LIMIT, 1,
+            account_source.PARSE_LIMIT, 1, platform,
         )
         note = f"✅ Источник добавлен. Собрано ссылок: {res['total']} (новых {res['added']})."
+        note += _too_long_note(res)
     except Exception as exc:
-        note = (f"⚠️ Источник добавлен, но первый парсинг не удался:\n{exc}\n"
-                "Можно повторить кнопкой «🔄 Обновить».")
+        scheduler._record_error(telegram_id, exc, stage="парсинг источника", platform=platform)
+        note = ("⚠️ Источник добавлен, но первый парсинг не удался. "
+                "Можно повторить кнопкой «🔄 Обновить»."
+                + _user_error_text(telegram_id, exc))
     await update.message.reply_text(note)
     await update.message.reply_text(
         "Твои источники:", reply_markup=sources_kb(telegram_id, account_id)
@@ -824,73 +917,27 @@ async def sources_account(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     return ConversationHandler.END
 
 
-async def sources_path(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    path = update.message.text.strip().strip('"')
-    try:
-        count = check_source(path)
-    except SourceError as e:
-        await update.message.reply_text(f"❌ {e}\n\nПришли корректный путь или /cancel.")
-        return SRC_PATH
-    context.user_data["src_path"] = path
-    await update.message.reply_text(
-        f"✅ База найдена, видео в ней: {count}.\n\n"
-        "Если нужно брать только один ник из базы — пришли его (например batek.official).\n"
-        "Если брать все — отправь «-»."
-    )
-    return SRC_USER
-
-
-async def sources_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    raw = update.message.text.strip().lstrip("@")
-    username = None if raw in ("-", "") else raw
-    telegram_id = update.effective_user.id
-    account_id = context.user_data.get("src_account_id")
-    db.add_source(telegram_id, context.user_data["src_name"], context.user_data["src_path"],
-                  username, kind="db", account_id=account_id)
-    await update.message.reply_text(
-        "✅ Источник добавлен.\n\nТвои источники:",
-        reply_markup=sources_kb(telegram_id, account_id),
-    )
-    return ConversationHandler.END
-
-
 # ─── Правила ──────────────────────────────────────────────────────────────────
 
-def rules_kb(telegram_id: int, account_id: int | None = None, page: int = 0) -> InlineKeyboardMarkup:
-    all_rules = list(db.get_rules(telegram_id, account_id=account_id))
-    pages = max(1, (len(all_rules) + GROUPS_PAGE_SIZE - 1) // GROUPS_PAGE_SIZE)
-    page = max(0, min(page, pages - 1))
+def rules_kb(telegram_id: int, account_id: int | None = None,
+             page: int = 0) -> InlineKeyboardMarkup:
+    chunk, page, pages = _paginate(
+        list(db.get_rules(telegram_id, account_id=account_id)), page, RULES_PAGE_SIZE)
     rows = []
-    for r in all_rules[page * GROUPS_PAGE_SIZE:(page + 1) * GROUPS_PAGE_SIZE]:
+    for r in chunk:
         mark = "🟢" if r["enabled"] else "⚪"
         rows.append([InlineKeyboardButton(
             f"{mark} {r['source_name']} → {r['group_name']}", callback_data=f"rule_open_{r['id']}"
         )])
-    nav = []
-    if page > 0:
-        nav.append(InlineKeyboardButton("⬅️", callback_data=f"rule_pg_{page - 1}"))
-    if pages > 1:
-        nav.append(InlineKeyboardButton(f"{page + 1}/{pages}", callback_data="noop"))
-    if page < pages - 1:
-        nav.append(InlineKeyboardButton("➡️", callback_data=f"rule_pg_{page + 1}"))
-    if nav:
-        rows.append(nav)
+    rows += _nav_row("rule_page", page, pages)
     rows.append([InlineKeyboardButton("➕ Добавить правило", callback_data="rule_add")])
     return InlineKeyboardMarkup(rows)
 
 
 def _rule_source_picker_kb(sources: list, page: int = 0) -> InlineKeyboardMarkup:
-    pages = max(1, (len(sources) + GROUPS_PAGE_SIZE - 1) // GROUPS_PAGE_SIZE)
-    page = max(0, min(page, pages - 1))
-    rows = [[InlineKeyboardButton(s["name"], callback_data=f"rule_src_{s['id']}")]
-            for s in sources[page * GROUPS_PAGE_SIZE:(page + 1) * GROUPS_PAGE_SIZE]]
-    nav = []
-    if page > 0:
-        nav.append(InlineKeyboardButton("⬅️", callback_data=f"rule_spg_{page - 1}"))
-    if page < pages - 1:
-        nav.append(InlineKeyboardButton("➡️", callback_data=f"rule_spg_{page + 1}"))
-    if nav:
-        rows.append(nav)
+    chunk, page, pages = _paginate(list(sources), page, RULES_PAGE_SIZE)
+    rows = [[InlineKeyboardButton(s["name"], callback_data=f"rule_src_{s['id']}")] for s in chunk]
+    rows += _nav_row("rule_spg", page, pages)
     return InlineKeyboardMarkup(rows)
 
 
@@ -913,6 +960,7 @@ def rule_detail_text(r) -> str:
         f"↕️ Порядок: {order}\n"
         f"🔄 Перезаливка: {repost}\n"
         f"📝 Описание: {(r['description'] or '—')[:100]}\n"
+        f"🏷 Плашка: {banner.describe(banner.parse_config(r['banner']))}\n"
         f"✅ Опубликовано: {db.count_published(r['id'])}"
     )
 
@@ -926,7 +974,8 @@ def rule_detail_kb(r) -> InlineKeyboardMarkup:
          InlineKeyboardButton("🕒 Слоты", callback_data=f"rule_slots_{rid}")],
         [InlineKeyboardButton("⏱ Длительность", callback_data=f"rule_dur_{rid}"),
          InlineKeyboardButton("↕️ Порядок", callback_data=f"rule_order_{rid}")],
-        [InlineKeyboardButton("📝 Описание", callback_data=f"rule_desc_{rid}")],
+        [InlineKeyboardButton("📝 Описание", callback_data=f"rule_desc_{rid}"),
+         InlineKeyboardButton("🏷 Плашка", callback_data=f"bn_open_{rid}")],
         [InlineKeyboardButton(
             "🔄 Перезаливка: выкл" if not r["allow_repost"] else "🔄 Перезаливка: вкл",
             callback_data=f"rule_repost_{rid}",
@@ -935,6 +984,134 @@ def rule_detail_kb(r) -> InlineKeyboardMarkup:
         [InlineKeyboardButton("🗑 Удалить правило", callback_data=f"rule_del_{rid}")],
         [InlineKeyboardButton("⬅️ К списку", callback_data="rule_list")],
     ])
+
+
+# ─── Плашка «Подписаться» (banner.py) ─────────────────────────────────────────
+
+def banner_text(r) -> str:
+    cfg = banner.parse_config(r["banner"])
+    title = f"«{cfg['title']}»" if cfg["title"] else "авто — название группы из VK"
+    hint = f"«{cfg['hint']}»" if cfg["hint"] else "нет"
+    return (
+        f"🏷 Плашка «Подписаться» · правило #{r['id']}\n"
+        f"👥 {r['source_name']} → {r['group_name']}\n\n"
+        f"Статус: {'✅ включена' if cfg['enabled'] else '⛔ выключена'}\n"
+        f"Название: {title}\n"
+        f"Аватарка: из VK (нет — буква на цветном круге)\n"
+        f"↳ из VK берутся один раз; поменяли в группе — нажми «🔄 Название и аватарка»\n"
+        f"Подпись: {hint}\n"
+        f"Кнопка: «{cfg['button']}»\n"
+        f"Где: {banner.POSITIONS[cfg['position']]} · когда: {banner.WHEN[cfg['when']]}\n"
+        f"Цвет: {banner.COLORS[cfg['color']][0]} · размер: {banner.SIZES[cfg['size']][0]}\n"
+        f"Клик курсором → «{banner.DONE_LABEL}»: {'да' if cfg['click'] else 'нет'}\n\n"
+        f"ℹ️ Плашка вшивается в ролик перед публикацией (перекодирование, как у «Обработки»). "
+        f"Ролики длиннее {banner.MAX_DURATION} с уходят без неё. Если наложить не вышло — "
+        f"ролик всё равно публикуется."
+    )
+
+
+def banner_kb(r) -> InlineKeyboardMarkup:
+    rid = r["id"]
+    cfg = banner.parse_config(r["banner"])
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("⛔ Выключить" if cfg["enabled"] else "✅ Включить",
+                              callback_data=f"bn_toggle_{rid}")],
+        [InlineKeyboardButton(f"📍 {banner.POSITIONS[cfg['position']]}", callback_data=f"bn_pos_{rid}"),
+         InlineKeyboardButton(f"⏱ {banner.WHEN[cfg['when']]}", callback_data=f"bn_when_{rid}")],
+        [InlineKeyboardButton(f"🎨 {banner.COLORS[cfg['color']][0]}", callback_data=f"bn_color_{rid}"),
+         InlineKeyboardButton(f"📏 {banner.SIZES[cfg['size']][0]}", callback_data=f"bn_size_{rid}")],
+        [InlineKeyboardButton(f"🖱 Клик: {'вкл' if cfg['click'] else 'выкл'}", callback_data=f"bn_click_{rid}")],
+        [InlineKeyboardButton("✏️ Название", callback_data=f"rule_btitle_{rid}"),
+         InlineKeyboardButton("✏️ Подпись", callback_data=f"rule_bhint_{rid}"),
+         InlineKeyboardButton("✏️ Кнопка", callback_data=f"rule_bbtn_{rid}")],
+        [InlineKeyboardButton("🔄 Название и аватарка", callback_data=f"bn_refresh_{rid}"),
+         InlineKeyboardButton("👁 Предпросмотр", callback_data=f"bn_prev_{rid}")],
+        [InlineKeyboardButton("⬅️ К правилу", callback_data=f"rule_open_{rid}")],
+    ])
+
+
+_BANNER_CYCLES = {
+    "pos":   ("position", banner.POSITIONS),
+    "when":  ("when", banner.WHEN),
+    "color": ("color", banner.COLORS),
+    "size":  ("size", banner.SIZES),
+}
+
+
+async def banner_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    _, action, rid = query.data.split("_")
+    r = db.get_rule(int(rid))
+    if not r or r["telegram_id"] != update.effective_user.id:
+        await query.answer("Правило не найдено", show_alert=True)
+        return
+    cfg = banner.parse_config(r["banner"])
+
+    if action == "prev":
+        await query.answer("Рисую предпросмотр…")
+        await _send_banner_preview(query.message, r, cfg)
+        return
+
+    if action == "refresh":
+        await query.answer("Обновляю из VK…")
+        token = db.get_vk_token_by_account(r["account_id"]) if r["account_id"] else None
+        loop = asyncio.get_running_loop()
+        try:
+            name, avatar = await loop.run_in_executor(
+                None, lambda: banner.group_brand(token, r["vk_group_id"], r["group_name"],
+                                                 refresh=True))
+        except Exception as exc:
+            scheduler._record_error(r["telegram_id"], exc, stage="плашка",
+                                    vk_group_id=r["vk_group_id"], vk_group_name=r["group_name"])
+            await query.message.reply_text("❌ Не удалось обновить из VK. Попробуй позже."
+                                           + _user_error_text(r["telegram_id"], exc))
+            return
+        await query.message.reply_text(
+            f"🔄 Обновлено из VK.\nНазвание: {name}\n"
+            f"Аватарка: {'есть' if avatar else 'нет — будет буква'}\n"
+            f"Новые ролики пойдут уже с ними. Посмотреть — «👁 Предпросмотр».")
+        return
+
+    await query.answer()
+    if action == "toggle":
+        cfg["enabled"] = not cfg["enabled"]
+    elif action == "click":
+        cfg["click"] = not cfg["click"]
+    elif action in _BANNER_CYCLES:
+        key, options = _BANNER_CYCLES[action]
+        cfg[key] = banner.cycle(options, cfg[key])
+    if action != "open":
+        db.update_rule(r["id"], banner=banner.dump_config(cfg))
+        r = db.get_rule(r["id"])
+    await query.edit_message_text(banner_text(r), reply_markup=banner_kb(r))
+
+
+async def _send_banner_preview(message, r, cfg) -> None:
+    """Отрисовать плашку на тёмном фоне 9:16 и прислать анимацией."""
+    import tempfile
+    token = db.get_vk_token_by_account(r["account_id"]) if r["account_id"] else None
+    fd, out = tempfile.mkstemp(suffix=".mp4")
+    os.close(fd)
+    loop = asyncio.get_running_loop()
+    try:
+        async with scheduler._process_semaphore():  # не грузить ядро вместе с публикацией
+            await loop.run_in_executor(
+                None, banner.preview, cfg, token, r["vk_group_id"], r["group_name"], out)
+        with open(out, "rb") as f:
+            await message.reply_animation(
+                f, caption="👁 Так плашка ляжет поверх ролика"
+                           + ("" if cfg["enabled"] else " (сейчас выключена)"))
+    except Exception as exc:
+        logger.exception("Предпросмотр плашки не удался")
+        scheduler._record_error(r["telegram_id"], exc, stage="плашка",
+                                vk_group_id=r["vk_group_id"], vk_group_name=r["group_name"])
+        await message.reply_text("❌ Предпросмотр не удался. Попробуй позже."
+                                 + _user_error_text(r["telegram_id"], exc))
+    finally:
+        try:
+            os.remove(out)
+        except OSError:
+            pass
 
 
 async def _plan_and_notify(query, context, rule_id: int) -> None:
@@ -965,6 +1142,31 @@ async def rules_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     cur_acc = _get_current_account(telegram_id, context.user_data)
     cur_acc_id = cur_acc["id"] if cur_acc else None
+
+    if data.startswith("rule_page_"):
+        await query.answer()
+        await query.edit_message_text(
+            "Твои правила публикации:",
+            reply_markup=rules_kb(telegram_id, cur_acc_id, int(data.rsplit("_", 1)[1])),
+        )
+        return
+
+    if data.startswith("rule_spg_"):
+        # Страница выбора источника: группа уже выбрана и лежит в user_data.
+        await query.answer()
+        group = db.get_group(context.user_data.get("new_rule_group") or 0)
+        if not group:
+            await query.edit_message_text(
+                "Что-то пошло не так, начни заново.",
+                reply_markup=rules_kb(telegram_id, cur_acc_id),
+            )
+            return
+        sources = db.get_sources(telegram_id, for_account_id=group["account_id"])
+        await query.edit_message_text(
+            "Теперь выбери источник:",
+            reply_markup=_rule_source_picker_kb(sources, int(data.rsplit("_", 1)[1])),
+        )
+        return
 
     if data == "rule_list":
         await query.answer()
@@ -1006,23 +1208,8 @@ async def rules_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 reply_markup=rules_kb(telegram_id, cur_acc_id),
             )
             return
-        await query.edit_message_text("Теперь выбери источник:", reply_markup=_rule_source_picker_kb(sources))
-        return
-
-    if data.startswith("rule_spg_"):
-        await query.answer()
-        page = int(data.rsplit("_", 1)[1])
-        group = db.get_group(context.user_data.get("new_rule_group") or 0)
-        sources = db.get_sources(telegram_id, for_account_id=group["account_id"] if group else cur_acc_id)
-        await query.edit_message_text("Теперь выбери источник:", reply_markup=_rule_source_picker_kb(sources, page))
-        return
-
-    if data.startswith("rule_pg_"):
-        await query.answer()
-        page = int(data.rsplit("_", 1)[1])
-        await query.edit_message_text(
-            "Твои правила публикации:", reply_markup=rules_kb(telegram_id, cur_acc_id, page)
-        )
+        await query.edit_message_text("Теперь выбери источник:",
+                                      reply_markup=_rule_source_picker_kb(sources))
         return
 
     if data.startswith("rule_src_"):
@@ -1110,7 +1297,14 @@ _RULE_FIELD_PROMPTS = {
     "desc":  "Пришли текст описания к записям (или «-», чтобы убрать):",
     "dur":   ("Фильтр по длительности в секундах. Пришли «min max» (например «30 60»).\n"
               "Только минимум: «30 -». Только максимум: «- 60». Убрать фильтр: «-»."),
+    "btitle": (f"Название на плашке (до {banner.MAX_TEXT} символов).\n"
+               "«-» — брать название группы из VK автоматически."),
+    "bhint":  (f"Подпись под названием (до {banner.MAX_TEXT} символов), например «Новые видео каждый день».\n"
+               "«-» — без подписи."),
+    "bbtn":   (f"Текст кнопки (до {banner.MAX_TEXT} символов), например «Подписаться».\n"
+               "«-» — вернуть «Подписаться»."),
 }
+_BANNER_FIELDS = {"btitle": "title", "bhint": "hint", "bbtn": "button"}
 
 
 async def rule_edit_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -1177,8 +1371,10 @@ async def rule_edit_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     error = None
     if field == "nday":
-        if not text.isdigit() or int(text) < 1:
-            error = "Нужно целое число ≥ 1."
+        sub = scheduler.subscription_of(update.effective_user.id)
+        cap = min(sub["videos_per_day"], MAX_VIDEOS_PER_DAY) if sub else MAX_VIDEOS_PER_DAY
+        if not (text.isdecimal() and len(text) <= 9 and 1 <= int(text) <= cap):
+            error = f"Нужно целое число от 1 до {cap}."
         else:
             db.update_rule(rid, videos_per_day=int(text))
     elif field == "slots":
@@ -1201,13 +1397,27 @@ async def rule_edit_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             error = err
         else:
             db.update_rule(rid, min_duration=lo, max_duration=hi)
+    elif field in _BANNER_FIELDS:
+        key = _BANNER_FIELDS[field]
+        if text != "-" and len(text) > banner.MAX_TEXT:
+            error = f"Слишком длинно: максимум {banner.MAX_TEXT} символов."
+        else:
+            cfg = banner.parse_config(db.get_rule(rid)["banner"])
+            if text == "-":
+                cfg[key] = {"title": None, "hint": "", "button": banner.DEFAULTS["button"]}[key]
+            else:
+                cfg[key] = text
+            db.update_rule(rid, banner=banner.dump_config(cfg))
 
     if error:
         await update.message.reply_text(f"❌ {error} Попробуй ещё раз или /cancel.")
         return RULE_EDIT_VALUE
 
     r = db.get_rule(rid)
-    await update.message.reply_text(rule_detail_text(r), reply_markup=rule_detail_kb(r))
+    if field in _BANNER_FIELDS:
+        await update.message.reply_text(banner_text(r), reply_markup=banner_kb(r))
+    else:
+        await update.message.reply_text(rule_detail_text(r), reply_markup=rule_detail_kb(r))
     context.user_data.pop("edit_rule_id", None)
     context.user_data.pop("edit_rule_field", None)
     return ConversationHandler.END
@@ -1223,7 +1433,7 @@ def _parse_duration_input(text: str) -> tuple[int | None, int | None, str | None
     def one(tok):
         if tok == "-":
             return None, None
-        if tok.isdigit():
+        if tok.isdecimal() and len(tok) <= 9:
             return int(tok), None
         return None, "не число"
 
@@ -1322,12 +1532,13 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     cur_acc_id = cur["id"] if cur else None
     rules = db.get_rules(telegram_id, account_id=cur_acc_id)
     if not rules:
-        await update.message.reply_text("Пока нет ни одного правила. Добавь через 📋 Правила.")
+        await update.message.reply_text(_subscription_line(telegram_id)
+                                        + "Пока нет ни одного правила. Добавь через 📋 Правила.")
         return
 
     acc_label = f"🔑 Аккаунт: {cur['name']}\n" if cur else ""
     pause_note = "⏸ Публикация ОСТАНОВЛЕНА (/startBot — включить)\n\n" if scheduler.is_publishing_paused() else ""
-    lines = [f"{pause_note}📊 Статус автопубликации:\n{acc_label}"]
+    lines = [f"{pause_note}{_subscription_line(telegram_id)}📊 Статус автопубликации:\n{acc_label}"]
     for r in rules:
         mark = "🟢" if r["enabled"] else "⚪"
         published = db.count_published(r["id"])
@@ -1473,6 +1684,7 @@ def _build_stats_chart(telegram_id: int, period: str) -> bytes | None:
         xlabel = "Дата"
         title = "Публикации за всё время"
 
+    plt = metrics._plt()
     fig, ax = plt.subplots(figsize=(10, 4))
     bar_color = "#5b9bd5"
     bars = ax.bar(range(len(labels)), values, color=bar_color, width=0.6, zorder=3)
@@ -1627,18 +1839,111 @@ def _is_admin(telegram_id: int) -> bool:
 
 
 def _is_allowed(telegram_id: int | None) -> bool:
-    """Пускать ли пользователя в бота: белый список пуст — всех, иначе ALLOWED_IDS + админов."""
-    if not ALLOWED_IDS:
+    """Пускать ли в бота. Админ — всегда; есть подписка — решает её срок; иначе белый
+    список ALLOWED_IDS (всех — только при ALLOWED_IDS=*)."""
+    if telegram_id is not None and telegram_id not in ADMIN_IDS:
+        sub = db.get_subscription(telegram_id)
+        if sub:
+            return subscriptions.is_active(sub)
+    if ALLOW_EVERYONE:
         return True
     return telegram_id is not None and (telegram_id in ALLOWED_IDS or telegram_id in ADMIN_IDS)
+
+
+# Кнопки с id записи из БД → чем её достать. callback_data приходит от клиента и её можно
+# подделать, поэтому принадлежность проверяется здесь, в одном месте, для всех обработчиков.
+# Новая кнопка с id — сразу сюда (см. tests/test_security.py).
+_OWNED_CALLBACKS = (
+    (re.compile(r"^acc_(?:switch|rename|token|del)_"), "get_account"),
+    (re.compile(r"^(?:g_(?:del|rename)|rule_grp)_"), "get_group"),
+    (re.compile(r"^(?:src_(?:del|refresh|start)|rule_src)_"), "get_source"),
+    (re.compile(r"^(?:t_(?:del|edit)|rule_tpl)_"), "get_template"),
+    (re.compile(r"^(?:bn_|rule_(?:open|toggle|order|repost|now|del|nday|slots|dur|btitle|bhint"
+                r"|bbtn|desc(?!_(?:manual|clear)$))_)"), "get_rule"),
+)
+
+
+def _owns_callback_target(telegram_id: int, data: str) -> bool:
+    for pattern, getter in _OWNED_CALLBACKS:
+        if pattern.match(data):
+            row_id = data.rsplit("_", 1)[1]
+            if not (row_id.isascii() and row_id.isdigit() and len(row_id) <= 18):
+                return False
+            row = getattr(db, getter)(int(row_id))
+            return bool(row) and row["telegram_id"] == telegram_id
+    return True
+
+
+_seen: dict[int, tuple] = {}            # что уже записано о пользователе — не писать на каждый апдейт
+_denied_replied: dict[int, float] = {}   # когда последний раз отвечали тому, у кого нет доступа
+
+
+def _remember_user(user) -> bool:
+    """Обновить имя и время визита (не чаще раза в 10 минут). True — пришёл впервые."""
+    username, name = getattr(user, "username", None), getattr(user, "full_name", None)
+    state = (username, name, int(time.time() // 600))
+    if _seen.get(user.id) == state:
+        return False
+    _seen[user.id] = state
+    return db.touch_user(user.id, username, (name or "")[:100] or None)
+
+
+def _users_button(text: str, telegram_id: int | None = None) -> InlineKeyboardMarkup | None:
+    if not WEBAPP_URL.startswith("https://"):
+        return None
+    url = WEBAPP_URL + (f"/?u={telegram_id}" if telegram_id else "/")
+    return InlineKeyboardMarkup([[InlineKeyboardButton(text, web_app=WebAppInfo(url))]])
+
+
+async def _reply_denied(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Объяснить отказ: на /start — как получить доступ, при истёкшей подписке — почему молчим."""
+    user, message = update.effective_user, getattr(update, "message", None)
+    chat = getattr(update, "effective_chat", None)
+    if not user or not message or not chat or chat.type != "private":
+        return
+    expired = db.get_subscription(user.id) is not None
+    if not expired and not (message.text or "").startswith("/start"):
+        return
+    now = time.time()
+    if now - _denied_replied.get(user.id, 0) < 60:
+        return
+    _denied_replied[user.id] = now
+    if expired:
+        await message.reply_text("⛔ Подписка закончилась. Группы и правила сохранены — "
+                                 "после продления всё продолжится.")
+        return
+    is_new = _remember_user(user)
+    await message.reply_text(
+        f"Доступ к боту — по подписке, её выдаёт администратор.\nТвой ID: {user.id}\n\n"
+        "Запрос отправлен. Когда доступ откроют, придёт сообщение.")
+    if is_new:
+        who = f"{user.full_name}" + (f" (@{user.username})" if user.username else "")
+        try:
+            await context.bot.send_message(
+                scheduler.OWNER_ID, f"🙋 Просит доступ: {who}\nID: {user.id}\n\n"
+                                    f"Выдать: /grant {user.id} trial 3",
+                reply_markup=_users_button("Открыть в панели", user.id))
+        except Exception:
+            logger.info("Владельцу не доставлен запрос доступа от %s", user.id)
 
 
 async def access_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Первым в цепочке: чужие апдейты молча отбрасываются, остальные обработчики их не видят."""
     user = update.effective_user
     if _is_allowed(user.id if user else None):
-        return
+        if user:
+            _remember_user(user)
+        query = getattr(update, "callback_query", None)
+        if query is None or _owns_callback_target(user.id, query.data or ""):
+            return
+        logger.warning("Чужая или удалённая запись: telegram_id=%s кнопка=%r", user.id, query.data)
+        await query.answer("Не найдено — открой список заново", show_alert=True)
+        raise ApplicationHandlerStop
     logger.info("Доступ закрыт для telegram_id=%s", user.id if user else None)
+    try:
+        await _reply_denied(update, context)
+    except Exception:
+        logger.exception("Не удалось ответить пользователю без доступа")
     raise ApplicationHandlerStop
 
 
@@ -1666,23 +1971,27 @@ def _pager_rows(page: int, total: int, prefix: str):
     return [nav] if nav else []
 
 
-def _own_list_view(telegram_id: int, page: int):
-    total = db.count_errors(telegram_id)
-    errors = db.get_errors(telegram_id, ERRORS_PAGE_SIZE, page * ERRORS_PAGE_SIZE)
-    rows = [[InlineKeyboardButton(_err_btn_label(e), callback_data=f"err_v_{e['id']}")] for e in errors]
-    rows += _pager_rows(page, total, "err_self")
-    return f"📋 Твои ошибки: {total}", _kb(rows)
+def _error_chart_row(target_id: int = 0) -> list[InlineKeyboardButton]:
+    """Кнопки графиков: все пользователи (0) или один."""
+    return [InlineKeyboardButton(f"📈 {d} дн", callback_data=f"err_ch_{d}_{target_id}")
+            for d in metrics.CHART_PERIODS]
+
+
+def _user_error_text(telegram_id: int, exc: Exception) -> str:
+    """Текст исключения — только админу; остальным ничего (подробности в журнале)."""
+    return f"\n{db.sanitize(str(exc))}" if _is_admin(telegram_id) else ""
 
 
 def _admin_users_view(page: int):
     total = db.count_users_with_errors()
     if not total:
-        return "🛠 Админ-панель ошибок\n\n✅ Ошибок пока нет.", None
+        return "🛠 Админ-панель ошибок\n\n✅ Журнал пуст.", InlineKeyboardMarkup([_error_chart_row()])
     users = db.get_users_with_errors(ERRORS_PAGE_SIZE, page * ERRORS_PAGE_SIZE)
     rows = [[InlineKeyboardButton(
         f"👤 {u['telegram_id']} · {u['cnt']} ошиб. · {_fmt_ts(u['last_at'])}",
         callback_data=f"err_u_{u['telegram_id']}_0")] for u in users]
     rows += _pager_rows(page, total, "err_au")
+    rows.append(_error_chart_row())
     return f"🛠 Админ-панель ошибок\nПользователей с ошибками: {total}", _kb(rows)
 
 
@@ -1691,11 +2000,12 @@ def _admin_user_errors_view(target_id: int, page: int):
     errors = db.get_errors(target_id, ERRORS_PAGE_SIZE, page * ERRORS_PAGE_SIZE)
     rows = [[InlineKeyboardButton(_err_btn_label(e), callback_data=f"err_v_{e['id']}")] for e in errors]
     rows += _pager_rows(page, total, f"err_u_{target_id}")
+    rows.append(_error_chart_row(target_id))
     rows.append([InlineKeyboardButton("⬅️ К пользователям", callback_data="err_au_0")])
     return f"👤 Пользователь {target_id}\nОшибок: {total}", InlineKeyboardMarkup(rows)
 
 
-def _detail_view(e, viewer_is_admin: bool):
+def _detail_view(e):
     grp = e["vk_group_name"] or "—"
     if e["vk_group_id"]:
         grp += f" (id {e['vk_group_id']})"
@@ -1715,67 +2025,61 @@ def _detail_view(e, viewer_is_admin: bool):
         text = text[:4000] + "\n…(обрезано)"
     rows = [[InlineKeyboardButton("📄 Полный traceback файлом", callback_data=f"err_tb_{e['id']}")]]
     rows.append([InlineKeyboardButton(
-        "⬅️ Назад", callback_data=f"err_u_{e['telegram_id']}_0" if viewer_is_admin else "err_self_0")])
+        "⬅️ Назад", callback_data=f"err_u_{e['telegram_id']}_0")])
     return text, InlineKeyboardMarkup(rows)
 
 
 async def cmd_errors(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    uid = update.effective_user.id
-    db.ensure_user(uid)
-    if _is_admin(uid):
-        text, kb = _admin_users_view(0)
-        await update.message.reply_text(text, reply_markup=kb)
+    """/errors — журнал и графики ошибок всех пользователей. Только админы."""
+    if not _is_admin(update.effective_user.id):
         return
-    if db.count_errors(uid) == 0:
-        await update.message.reply_text("✅ У тебя нет залогированных ошибок.")
-        return
-    text, kb = _own_list_view(uid, 0)
+    text, kb = _admin_users_view(0)
     await update.message.reply_text(text, reply_markup=kb)
 
 
 async def errors_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    uid = update.effective_user.id
-    is_admin = _is_admin(uid)
+    # Проверка на входе: у пользователей могли остаться старые кнопки и подделанные id.
+    if not _is_admin(update.effective_user.id):
+        await query.answer("Недостаточно прав", show_alert=True)
+        return
     parts = query.data.split("_")
     kind = parts[1]
 
-    if kind == "self":
-        await query.answer()
-        text, kb = _own_list_view(uid, int(parts[2]))
-        await query.edit_message_text(text, reply_markup=kb)
-    elif kind == "au":
-        if not is_admin:
-            await query.answer("Недостаточно прав", show_alert=True); return
+    if kind == "au":
         await query.answer()
         text, kb = _admin_users_view(int(parts[2]))
         await query.edit_message_text(text, reply_markup=kb)
     elif kind == "u":
-        if not is_admin:
-            await query.answer("Недостаточно прав", show_alert=True); return
         await query.answer()
         text, kb = _admin_user_errors_view(int(parts[2]), int(parts[3]))
         await query.edit_message_text(text, reply_markup=kb)
-    elif kind == "v":
+    elif kind == "ch":
+        await query.answer()
+        days, target = int(parts[2]), int(parts[3])
+        loop = asyncio.get_running_loop()
+        chart = await loop.run_in_executor(
+            None, metrics.build_errors_chart, days, None, target or None)
+        if chart is None:
+            await query.message.reply_text(f"✅ За {days} дн ошибок нет.")
+            return
+        who = f"Пользователь {target}" if target else "Все пользователи"
+        await query.message.reply_photo(photo=BytesIO(chart), caption=f"📈 Ошибки · {who} · {days} дн")
+    elif kind in ("v", "tb"):
         e = db.get_error(int(parts[2]))
         if not e:
-            await query.answer("Не найдено", show_alert=True); return
-        if not is_admin and e["telegram_id"] != uid:
-            await query.answer("Недостаточно прав", show_alert=True); return
+            await query.answer("Не найдено", show_alert=True)
+            return
         await query.answer()
-        text, kb = _detail_view(e, is_admin)
-        await query.edit_message_text(text, reply_markup=kb)
-    elif kind == "tb":
-        e = db.get_error(int(parts[2]))
-        if not e:
-            await query.answer("Не найдено", show_alert=True); return
-        if not is_admin and e["telegram_id"] != uid:
-            await query.answer("Недостаточно прав", show_alert=True); return
-        await query.answer()
+        if kind == "v":
+            text, kb = _detail_view(e)
+            await query.edit_message_text(text, reply_markup=kb)
+            return
         content = e["traceback"] or e["message"] or "—"
-        bio = BytesIO(content.encode("utf-8"))
-        bio.name = f"error_{e['id']}.txt"
-        await query.message.reply_document(document=bio, filename=f"error_{e['id']}.txt")
+        name = f"error_{e['id']}.txt"
+        await query.message.reply_document(document=BytesIO(content.encode("utf-8")), filename=name)
+    else:
+        await query.answer()
 
 
 async def _cleanup_errors_job(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1783,6 +2087,70 @@ async def _cleanup_errors_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     deleted = await loop.run_in_executor(None, db.cleanup_old_errors, ERROR_RETENTION_DAYS)
     if deleted:
         logger.info("Очистка логов ошибок: удалено %s записей", deleted)
+
+
+# ─── Пользователи и подписки (только владелец) ───────────────────────────────────
+
+def _webapp_access() -> tuple[set, bool]:
+    return ALLOWED_IDS, ALLOW_EVERYONE
+
+
+def _subscription_line(telegram_id: int) -> str:
+    sub = scheduler.subscription_of(telegram_id)
+    if not sub:
+        return ""
+    until = f"{datetime.fromtimestamp(sub['expires_at'], tz=MOSCOW_TZ):%d.%m.%Y}"
+    return (f"🎫 Подписка «{subscriptions.plan_title(sub['plan'])}» до {until} · "
+            f"групп {db.count_groups(telegram_id)} из {db.group_limit(telegram_id)} · "
+            f"до {sub['videos_per_day']} роликов в день на группу\n\n")
+
+
+async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/users — кнопка панели и короткий список пользователей."""
+    if not scheduler.is_owner(update.effective_user.id):
+        return
+    users = webapp_server._overview(_webapp_access)
+    marks = {"admin": "👑", "active": "🟢", "expired": "🔴", "listed": "⚪", "none": "🙋"}
+    order = ["none", "active", "expired", "listed", "admin"]
+    users.sort(key=lambda u: (order.index(u["status"]), u["expires_at"] or 0))
+    lines = [f"🎫 Пользователей: {len(users)}", ""]
+    for u in users[:30]:
+        line = f"{marks[u['status']]} {u['name'] or 'без имени'} · {u['id']}"
+        if u["status"] in ("active", "expired"):
+            until = datetime.fromtimestamp(u["expires_at"], tz=MOSCOW_TZ)
+            line += f" · {u['plan_title']} до {until:%d.%m.%Y}"
+        lines.append(line)
+    if len(users) > 30:
+        lines.append(f"…и ещё {len(users) - 30} — в панели")
+    lines += ["", "🟢 подписка · 🔴 закончилась · ⚪ белый список · 🙋 ждёт доступа",
+              f"Выдать: /grant ID тариф дни (тарифы: {', '.join(subscriptions.PLANS)})"]
+    kb = _users_button("Открыть панель")
+    if not kb:
+        lines.append("Панель не подключена: задай WEBAPP_URL (см. README).")
+    await update.message.reply_text("\n".join(lines)[:4096], reply_markup=kb)
+
+
+async def cmd_grant(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/grant <id> <тариф> <дни> — выдать подписку без панели."""
+    if not scheduler.is_owner(update.effective_user.id):
+        return
+    try:
+        uid, plan, days = int(context.args[0]), context.args[1].lower(), int(context.args[2])
+    except (IndexError, ValueError):
+        await update.message.reply_text(
+            "Формат: /grant ID тариф дни\nНапример: /grant 123456789 trial 3\n"
+            f"Тарифы: {', '.join(subscriptions.PLANS)}")
+        return
+    try:
+        sub, notified = await webapp_server.grant_and_notify(
+            context.application, uid, plan, days, update.effective_user.id)
+    except subscriptions.SubscriptionError as exc:
+        await update.message.reply_text(f"❌ {exc}")
+        return
+    until = f"{datetime.fromtimestamp(sub['expires_at'], tz=MOSCOW_TZ):%d.%m.%Y}"
+    await update.message.reply_text(
+        f"✅ {uid}: «{subscriptions.plan_title(plan)}» до {until}."
+        + ("" if notified else "\n⚠️ Сообщение ему не доставлено: пусть нажмёт /start в боте."))
 
 
 # ─── Метрика групп (только админ) ─────────────────────────────────────────────
@@ -1909,6 +2277,49 @@ async def cmd_start_publishing(update: Update, context: ContextTypes.DEFAULT_TYP
     await update.message.reply_text("▶️ Публикация возобновлена.")
 
 
+# ─── /reparse — перепарсинг всех источников-аккаунтов ─────────────────────────
+
+async def cmd_reparse(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Прогнать парсер по всем источникам-аккаунтам всех пользователей (только ADMIN_IDS).
+
+    Идёт в фоне: бот отвечает дальше, прогресс — правкой одного сообщения."""
+    if not _is_admin(update.effective_user.id):
+        return
+    if scheduler.is_refreshing_sources():
+        await update.message.reply_text("⏳ Парсинг источников уже идёт — дождись его окончания.")
+        return
+    total = len(db.get_account_sources())
+    if not total:
+        await update.message.reply_text("Источников-аккаунтов нет — парсить нечего.")
+        return
+    status = await update.message.reply_text(f"⏳ Перепарсинг {total} источников…")
+    context.application.create_task(_run_reparse(status), update=update)
+
+
+async def _run_reparse(status) -> None:
+    added, failed = 0, []
+
+    async def on_result(s, i, total, res, exc):
+        nonlocal added
+        if exc is None:
+            added += res["added"]
+        else:
+            failed.append(f"• {s['name']} (@{s['account']}): {db.sanitize(str(exc))[:120]}")
+        try:
+            await status.edit_text(f"⏳ Перепарсинг: {i}/{total}, новых роликов {added}…")
+        except Exception:
+            pass  # «message is not modified» и т.п. — прогресс не важнее парсинга
+
+    ok = await scheduler.refresh_account_sources(None, on_result=on_result, full=True)
+    text = f"✅ Перепарсинг готов: успешно {ok}, новых роликов {added}."
+    if failed:
+        text += f"\n\n❌ Ошибки ({len(failed)}), подробности — в /errors:\n" + "\n".join(failed[:20])
+    try:
+        await status.edit_text(text[:4000])
+    except Exception:
+        await status.reply_text(text[:4000])
+
+
 # ─── /cancel ──────────────────────────────────────────────────────────────────
 
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -1918,9 +2329,54 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 
 # ─── main ─────────────────────────────────────────────────────────────────────
 
+async def _post_init(app) -> None:
+    """Вычистить VK-токены, которые старые версии оставляли в bot_state.pickle, и запустить план."""
+    dirty = [uid for uid, data in app.user_data.items()
+             if data.pop("pending_account_token", None) is not None]
+    if dirty:
+        app.mark_data_for_update_persistence(user_ids=dirty)
+        await app.update_persistence()
+        logger.info("Токены удалены из сохранённого состояния у %s пользователей", len(dirty))
+    await scheduler.restore_and_schedule(app)
+    if WEBAPP_URL:
+        await _start_webapp(app)
+
+
+async def _start_webapp(app) -> None:
+    """Поднять панель и повесить её на кнопку меню владельца. Сбой бота не останавливает."""
+    try:
+        _webapp["runner"] = await webapp_server.start(
+            app, TELEGRAM_TOKEN, _webapp_access, WEBAPP_HOST, WEBAPP_PORT)
+    except Exception:
+        logger.exception("Панель админа не запустилась")
+        return
+    if not WEBAPP_URL.startswith("https://"):
+        logger.warning("WEBAPP_URL должен начинаться с https:// — Telegram не откроет панель")
+        return
+    if not scheduler.is_owner(scheduler.OWNER_ID):
+        logger.warning("OWNER_ID нет в ADMIN_IDS — панель никому не откроется")
+        return
+    try:
+        await app.bot.set_chat_menu_button(
+            chat_id=scheduler.OWNER_ID,
+            menu_button=MenuButtonWebApp("Панель", WebAppInfo(WEBAPP_URL + "/")))
+    except Exception:
+        logger.info("Кнопка панели владельцу не поставлена")
+
+
+_webapp: dict = {}
+
+
+async def _post_shutdown(app) -> None:
+    runner = _webapp.pop("runner", None)
+    if runner:
+        await runner.cleanup()
+
+
 def main() -> None:
     if not TELEGRAM_TOKEN:
         raise SystemExit("Не задан TELEGRAM_TOKEN в .env")
+    os.umask(0o077)   # базы, состояние и временные ролики — только владельцу процесса
 
     db.init_db()
 
@@ -1929,12 +2385,14 @@ def main() -> None:
         Application.builder()
         .token(TELEGRAM_TOKEN)
         .persistence(persistence)
-        .post_init(scheduler.restore_and_schedule)
+        .post_init(_post_init)
+        .post_shutdown(_post_shutdown)
         .concurrent_updates(True)
         .connect_timeout(30.0).read_timeout(30.0).write_timeout(30.0).pool_timeout(30.0)
         .get_updates_connect_timeout(30.0).get_updates_read_timeout(30.0)
         .build()
     )
+    scheduler.configure_job_queue(app)
 
     accounts_conv = ConversationHandler(
         entry_points=[
@@ -1968,14 +2426,12 @@ def main() -> None:
     sources_conv = ConversationHandler(
         entry_points=[
             CommandHandler("sources", cmd_sources),
-            CallbackQueryHandler(sources_button, pattern=r"^(src_add|src_del_|src_refresh_|src_start_)"),
+            CallbackQueryHandler(sources_button, pattern=r"^(src_add|src_del_|src_refresh_|src_start_|src_page_\d+)"),
         ],
         states={
             SRC_NAME:    [MessageHandler(filters.TEXT & ~filters.COMMAND, sources_name)],
-            SRC_TYPE:    [CallbackQueryHandler(sources_type, pattern=r"^src_type_(account|db)$")],
+            SRC_TYPE:    [CallbackQueryHandler(sources_type, pattern=r"^src_type_(account|youtube|ytvideos)$")],
             SRC_ACCOUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, sources_account)],
-            SRC_PATH:    [MessageHandler(filters.TEXT & ~filters.COMMAND, sources_path)],
-            SRC_USER:    [MessageHandler(filters.TEXT & ~filters.COMMAND, sources_user)],
             SRC_START:   [MessageHandler(filters.TEXT & ~filters.COMMAND, sources_start_save)],
         },
         fallbacks=[CommandHandler("cancel", cmd_cancel)],
@@ -1983,7 +2439,7 @@ def main() -> None:
     )
 
     rule_edit_conv = ConversationHandler(
-        entry_points=[CallbackQueryHandler(rule_edit_start, pattern=r"^rule_(nday|slots|desc|dur)_\d+$")],
+        entry_points=[CallbackQueryHandler(rule_edit_start, pattern=r"^rule_(nday|slots|desc|dur|btitle|bhint|bbtn)_\d+$")],
         states={
             RULE_EDIT_VALUE: [MessageHandler(filters.TEXT & ~filters.COMMAND, rule_edit_save)],
             RULE_DESC_PICK: [CallbackQueryHandler(
@@ -2025,6 +2481,10 @@ def main() -> None:
     app.add_handler(CommandHandler("startBot", cmd_start_publishing))
     app.add_handler(CommandHandler("process", cmd_process))
     app.add_handler(CommandHandler("metrics", cmd_metrics))
+    app.add_handler(CommandHandler("reparse", cmd_reparse))
+    app.add_handler(CommandHandler("users", cmd_users))
+    app.add_handler(CommandHandler("grant", cmd_grant))
+    app.add_handler(CallbackQueryHandler(banner_button, pattern=r"^bn_(open|toggle|pos|when|color|size|click|prev|refresh)_\d+$"))
     app.add_handler(CallbackQueryHandler(metrics_callback, pattern=r"^met_(refresh|text|chart_\d+)$"))
     app.add_handler(CallbackQueryHandler(stats_callback, pattern=r"^stats_period_"))
     app.add_handler(CallbackQueryHandler(stats_chart_callback, pattern=r"^stats_chart_"))
@@ -2039,7 +2499,7 @@ def main() -> None:
     app.add_handler(rule_edit_conv)
     app.add_handler(CallbackQueryHandler(
         rules_button,
-        pattern=r"^(rule_list|rule_add|rule_pg_|rule_gpg_|rule_spg_|rule_src_|rule_grp_|rule_open_|rule_toggle_|rule_order_|rule_repost_|rule_now_|rule_del_)",
+        pattern=r"^(rule_list|rule_add|rule_gpg_|rule_spg_|rule_page_|rule_src_|rule_grp_|rule_open_|rule_toggle_|rule_order_|rule_repost_|rule_now_|rule_del_)",
     ))
 
     scheduler.register_jobs(app)

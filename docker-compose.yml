@@ -2,10 +2,15 @@ services:
   bot:
     build: .
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       - TELEGRAM_TOKEN=${TELEGRAM_TOKEN}
       - ADMIN_IDS=${ADMIN_IDS:-968500846}
-      # Кто может писать боту (через запятую); админы допущены всегда. Пусто — всем.
+      # Один человек, которому доступны панель, /users и /grant (должен быть и в ADMIN_IDS).
+      - OWNER_ID=${OWNER_ID:-968500846}
+      # Кто может писать боту (через запятую); админы допущены всегда.
+      # Пусто — список ниже; * — открыть всем.
       - ALLOWED_IDS=${ALLOWED_IDS:-968500846,1725109568,1172736921}
       # Ключ шифрования VK-токенов. Если задан — используется вместо data/token.key.
       # Менять после того, как токены уже зашифрованы, нельзя (расшифровка сломается).
@@ -19,7 +24,20 @@ services:
       - REPLACEMENT_DELAY_SECONDS=${REPLACEMENT_DELAY_SECONDS:-60}
       - MAX_REPLACEMENTS_IN_ROW=${MAX_REPLACEMENTS_IN_ROW:-2}
       - UNAVAILABLE_RETRY_DAYS=${UNAVAILABLE_RETRY_DAYS:-7}
+      # Прокси для скачивания: TikTok — запасной путь, YouTube — если не задан YOUTUBE_PROXY.
       - DOWNLOAD_PROXY=${DOWNLOAD_PROXY:-}
+      # YouTube из России заблокирован — нужен зарубежный прокси.
+      # Куки (если просит «подтвердите, что вы не бот») — файл ./data/youtube_cookies.txt.
+      - YOUTUBE_PROXY=${YOUTUBE_PROXY:-}
+      # Обычные ролики YouTube: лимит длительности в секундах (пусто — без лимита) и качество.
+      - YOUTUBE_VIDEO_MAX_DURATION=${YOUTUBE_VIDEO_MAX_DURATION:-}
+      - YOUTUBE_VIDEO_MAX_HEIGHT=${YOUTUBE_VIDEO_MAX_HEIGHT:-1080}
+      # Предпочитаемый язык звука YouTube (пусто — не выбирать).
+      - YOUTUBE_AUDIO_LANG=${YOUTUBE_AUDIO_LANG:-ru}
+      # Последних роликов при первом парсинге (0 — все) и при ежедневной проверке.
+      # Старое добирается само, когда у правила кончается запас.
+      - PARSE_LIMIT=${PARSE_LIMIT:-200}
+      - DAILY_PARSE_LIMIT=${DAILY_PARSE_LIMIT:-100}
       - PUBLISH_WINDOW_START_HOUR=${PUBLISH_WINDOW_START_HOUR:-9}
       - PUBLISH_WINDOW_END_HOUR=${PUBLISH_WINDOW_END_HOUR:-22}
       - DAILY_PLAN_HOUR=${DAILY_PLAN_HOUR:-0}
@@ -27,15 +45,17 @@ services:
       - ERROR_RETENTION_DAYS=${ERROR_RETENTION_DAYS:-5}
       - ERROR_CLEANUP_INTERVAL_DAYS=${ERROR_CLEANUP_INTERVAL_DAYS:-5}
       # Сколько VK-групп может завести один пользователь.
-      - MAX_GROUPS_PER_USER=${MAX_GROUPS_PER_USER:-30}
+      - MAX_GROUPS_PER_USER=${MAX_GROUPS_PER_USER:-40}
       # Ежедневный снимок подписчиков всех групп для /metrics (МСК).
       - METRICS_HOUR=${METRICS_HOUR:-23}
       - METRICS_MINUTE=${METRICS_MINUTE:-50}
+      # Панель админа (мини-аппа): внешний https-адрес. Пусто — панель выключена.
+      # Наружу её выставляет Caddy, см. docker-compose.web.yml и README.
+      - WEBAPP_URL=${WEBAPP_URL:-}
+      - WEBAPP_HOST=0.0.0.0
+      - WEBAPP_PORT=8080
     volumes:
       - ./data:/app/data
-      # Базы парсера должны быть доступны боту по тем же путям, что указаны в
-      # источниках. Смонтируй папку с базами парсера сюда (пример):
-      # - C:/Users/androed/Desktop/парсер:/parser:ro
 
   xray:
     image: teddysun/xray:latest

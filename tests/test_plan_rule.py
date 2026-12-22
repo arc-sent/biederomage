@@ -123,3 +123,19 @@ def test_plan_rule_loop_continues_after_source_error(user_group_source, tmp_path
     # Рабочее правило должно получить пост несмотря на сломанное
     assert db.get_scheduled_ids(rid_good), "рабочее правило должно быть запланировано"
     assert not db.get_scheduled_ids(rid_broken), "сломанное правило — без постов"
+
+
+def test_restarts_after_window_end_do_not_stack_tomorrow(user_group_source, tmp_path, monkeypatch):
+    """После 22:00 план уходит на завтра; повторный прогон не должен добавлять ещё норму."""
+    class _Late(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return MOSCOW_TZ.localize(datetime(2026, 7, 23, 23, 0))
+
+    monkeypatch.setattr(scheduler, "datetime", _Late)
+    rid = _make_rule_with_source(user_group_source, tmp_path, n_videos=9, videos_per_day=3)
+    for _ in range(3):
+        scheduler.plan_rule(FakeJobQueue(), db.get_rule(rid))
+    posts = db.get_scheduled_posts()
+    assert len(posts) == 3
+    assert all(datetime.fromtimestamp(p["publish_at"], MOSCOW_TZ).day == 24 for p in posts)

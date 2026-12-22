@@ -111,7 +111,7 @@ def test_fetch_groups_members_parses_both_formats(monkeypatch, payload, expected
         def json(self):
             return payload
 
-    monkeypatch.setattr(vk.requests, "get", lambda *a, **k: R())
+    monkeypatch.setattr(vk.requests, "post", lambda *a, **k: R())
     assert vk.fetch_groups_members("t", [-1]) == expected
 
 
@@ -122,7 +122,7 @@ def test_fetch_groups_members_raises_on_api_error(monkeypatch):
         def json(self):
             return {"error": {"error_code": 5, "error_msg": "auth"}}
 
-    monkeypatch.setattr(vk.requests, "get", lambda *a, **k: R())
+    monkeypatch.setattr(vk.requests, "post", lambda *a, **k: R())
     with pytest.raises(VKError):
         vk.fetch_groups_members("t", [1])
 

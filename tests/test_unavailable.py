@@ -22,7 +22,8 @@ BLOCKED = ("ERROR: [TikTok] 7520139243537141010: "
      "You do not have permission to view this post"),
     ("Unable to download webpage: Read timed out", None),       # сеть — не навсегда
     ("unable to download video data: HTTP Error 403: Forbidden", None),
-    ("Видео слишком длинное — 5:00. Максимум 3:00.", None),     # лимит могут поднять
+    ("Видео слишком длинное — 5:00. Максимум 3:00.", downloader.TOO_LONG_REASON),   # на 30 дней
+    ("[TikTok] 1: Video not available, status code 10231", downloader.TIKTOK_HIDDEN_REASON),
 ])
 def test_unavailable_reason(message, expected):
     assert downloader.unavailable_reason(RuntimeError(message)) == expected
@@ -121,7 +122,7 @@ def test_dead_video_is_replaced_by_next(user_group_source, tmp_path, monkeypatch
     post_id = _queue_video(rid)
     monkeypatch.setattr(downloader, "DOWNLOAD_PROXY", "socks5h://xray:1080")
 
-    async def dead(url, token):
+    async def dead(url, token, **kw):
         raise RuntimeError(BLOCKED)
 
     monkeypatch.setattr(scheduler, "_download", dead)
@@ -141,7 +142,7 @@ def test_network_error_is_not_replaced(user_group_source, tmp_path, monkeypatch,
     rid = _make_rule_with_source(user_group_source, str(tmp_path), n_videos=3)
     post_id = _queue_video(rid)
 
-    async def flaky(url, token):
+    async def flaky(url, token, **kw):
         raise RuntimeError(message)
 
     monkeypatch.setattr(scheduler, "_download", flaky)
@@ -155,6 +156,7 @@ def test_network_error_is_not_replaced(user_group_source, tmp_path, monkeypatch,
 @pytest.fixture(autouse=True)
 def _reset_streak_and_clock(monkeypatch):
     monkeypatch.setattr(scheduler, "datetime", _FixedDatetime)
+    monkeypatch.setattr(scheduler, "ADMIN_IDS", {1001})   # подробности замен видит только админ
     scheduler._dead_streak.clear()
     yield
     scheduler._dead_streak.clear()
@@ -164,7 +166,7 @@ def test_unavailable_video_returns_to_plan(user_group_source, tmp_path, monkeypa
     rid = _make_rule_with_source(user_group_source, str(tmp_path), n_videos=1)
     monkeypatch.setattr(scheduler, "MAX_REPLACEMENTS_IN_ROW", 0)
 
-    async def dead(url, token):
+    async def dead(url, token, **kw):
         raise RuntimeError("This video has been removed")
 
     monkeypatch.setattr(scheduler, "_download", dead)
@@ -182,7 +184,7 @@ def test_replacement_chain_stops_after_limit(user_group_source, tmp_path, monkey
     post_id = _queue_video(rid)
     monkeypatch.setattr(downloader, "DOWNLOAD_PROXY", "socks5h://xray:1080")
 
-    async def dead(url, token):
+    async def dead(url, token, **kw):
         raise RuntimeError(BLOCKED)
 
     monkeypatch.setattr(scheduler, "_download", dead)
@@ -208,7 +210,7 @@ def test_replacement_preserves_dedup_and_fills_one_slot(user_group_source, tmp_p
     _queue_video(rid, "v3")
     post_id = _queue_video(rid)
 
-    async def dead(url, token):
+    async def dead(url, token, **kw):
         raise RuntimeError("This video has been removed")
 
     monkeypatch.setattr(scheduler, "_download", dead)
@@ -231,7 +233,7 @@ def test_replacement_does_not_overfill_tomorrow(user_group_source, tmp_path, mon
     _queue_video(rid, "v3", publish_at=int(tomorrow.timestamp()))
     post_id = _queue_video(rid)
 
-    async def dead(url, token):
+    async def dead(url, token, **kw):
         raise RuntimeError("This video has been removed")
 
     monkeypatch.setattr(scheduler, "_download", dead)
@@ -246,7 +248,7 @@ def test_success_resets_replacement_streak(user_group_source, tmp_path, monkeypa
     rid = _make_rule_with_source(user_group_source, str(tmp_path))
     scheduler._dead_streak[rid] = scheduler.MAX_REPLACEMENTS_IN_ROW + 1
 
-    async def download(url, token):
+    async def download(url, token, **kw):
         return str(tmp_path / "video.mp4"), "Title"
 
     async def publish(*args):
@@ -265,7 +267,7 @@ def test_cancelled_publication_keeps_queue_entry(user_group_source, tmp_path, mo
     video = tmp_path / "video.mp4"
     video.write_bytes(b"test")
 
-    async def download(url, token):
+    async def download(url, token, **kw):
         return str(video), "Title"
 
     async def cancel_during_wait():

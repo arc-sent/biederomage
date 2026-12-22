@@ -29,21 +29,6 @@ def _connect_ro(db_path: str) -> sqlite3.Connection:
         raise SourceError(f"Не удалось открыть базу источника: {e}") from e
 
 
-def check_source(db_path: str) -> int:
-    """Проверить, что база доступна и в ней есть таблица videos. Вернуть кол-во видео."""
-    conn = _connect_ro(db_path)
-    try:
-        row = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='videos'"
-        ).fetchone()
-        if not row:
-            raise SourceError("В базе источника нет таблицы 'videos'. Это точно база парсера?")
-        cnt = conn.execute("SELECT COUNT(*) AS c FROM videos").fetchone()["c"]
-        return cnt
-    finally:
-        conn.close()
-
-
 def fetch_candidates(
     db_path: str,
     *,
@@ -87,7 +72,10 @@ def fetch_candidates(
     # exclude_ids. Берём limit + len(exclude_ids) + 100 строк — с запасом на
     # уже опубликованные, которые идут первыми в порядке сортировки.
     if limit is not None:
-        sql += f" LIMIT {min(limit + len(exclude_ids) + 100, 10_000)}"
+        # Без потолка: раньше было min(…, 10_000) — у правила с ~10 тыс. опубликованных
+        # все 10 тыс. строк оказывались исключёнными, источник выглядел «исчерпанным»,
+        # и при allow_repost история публикаций стиралась (перезалив всего заново).
+        sql += f" LIMIT {limit + len(exclude_ids) + 100}"
 
     conn = _connect_ro(db_path)
     try:

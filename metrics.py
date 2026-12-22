@@ -31,7 +31,7 @@ CHART_PERIODS = (7, 30, 90)
 
 # ─── Сбор снимка ──────────────────────────────────────────────────────────────
 
-def _group_candidates() -> tuple[dict[int, list[int]], dict[int, str]]:
+def _group_candidates(telegram_id: int | None = None) -> tuple[dict[int, list[int]], dict[int, str]]:
     """{vk_group_id: [account_id, ...]} и {vk_group_id: имя из бота}.
 
     Одна VK-группа может быть у нескольких пользователей — запрашиваем её один раз,
@@ -40,6 +40,8 @@ def _group_candidates() -> tuple[dict[int, list[int]], dict[int, str]]:
     cands: dict[int, list[int]] = {}
     names: dict[int, str] = {}
     for g in db.get_all_groups_for_metrics():
+        if telegram_id is not None and g["telegram_id"] != telegram_id:
+            continue
         gid = abs(int(g["vk_group_id"]))
         names.setdefault(gid, g["name"])
         lst = cands.setdefault(gid, [])
@@ -118,10 +120,10 @@ def _fmt_delta(value: int | None, approx: bool) -> str:
     return f"{value:+d}" + ("*" if approx else "")
 
 
-def report_data(now: int | None = None) -> dict:
+def report_data(now: int | None = None, telegram_id: int | None = None) -> dict:
     """Данные отчёта: строки по группам (крупные сверху), итоги, группы без данных."""
     now = int(now if now is not None else time.time())
-    cands, names = _group_candidates()
+    cands, names = _group_candidates(telegram_id)
     rows, missing = [], []
     for gid in cands:
         latest = db.get_latest_metric_before(gid, now)
@@ -134,7 +136,7 @@ def report_data(now: int | None = None) -> dict:
             "name": names.get(gid) or str(gid),
             "members": cur,
             "deltas": {d: _delta(gid, cur, now, d) for d in DELTA_PERIODS},
-            "posts": db.count_published_to_vk_group(gid, now - 7 * DAY, now + 1),
+            "posts": db.count_published_to_vk_group(gid, now - 7 * DAY, now + 1, telegram_id),
         })
     rows.sort(key=lambda r: r["members"], reverse=True)
     totals = {}
@@ -246,6 +248,8 @@ def _plt():
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    # Имена групп задают пользователи: «$» в имени включал разбор формул и ронял весь отчёт.
+    plt.rcParams["text.parse_math"] = False
     return plt
 
 
@@ -297,6 +301,91 @@ def build_chart(days: int, now: int | None = None, group_id: int | None = None) 
     return buf.read()
 
 
+# ─── График ошибок (/errors) ──────────────────────────────────────────────────
+
+ERROR_COLOR = "#e15759"
+ERROR_TOP = 7   # строк в «причинах» и «группах», остальное сворачивается в «прочие»
+
+
+def error_series(days: int, now: int | None = None, telegram_id: int | None = None) -> dict:
+    """Ошибки за days дней: {"days": [(день, число)], "reasons"/"groups": [(имя, число)]}."""
+    now = int(now if now is not None else time.time())
+    today = datetime.fromtimestamp(now, MOSCOW_TZ).date()
+    dates = [today - timedelta(days=i) for i in range(days - 1, -1, -1)]
+    per_day = {d.isoformat(): 0 for d in dates}
+    reasons: dict[str, int] = {}
+    groups: dict[int, list] = {}
+    for r in db.get_error_stats(dates[0].isoformat(), telegram_id):
+        if r["day"] not in per_day:
+            continue
+        per_day[r["day"]] += r["cnt"]
+        reasons[r["reason"]] = reasons.get(r["reason"], 0) + r["cnt"]
+        g = groups.setdefault(r["vk_group_id"], ["без группы", 0])
+        if r["vk_group_id"]:
+            g[0] = r["vk_group_name"] or str(r["vk_group_id"])
+        g[1] += r["cnt"]
+
+    def top(items):
+        items = sorted(items, key=lambda x: -x[1])
+        rest = sum(n for _, n in items[ERROR_TOP:])
+        return items[:ERROR_TOP] + ([("прочие", rest)] if rest else [])
+    return {"days": [(d, per_day[d.isoformat()]) for d in dates],
+            "reasons": top(reasons.items()), "groups": top([tuple(g) for g in groups.values()])}
+
+
+def _draw_top(ax, items: list[tuple[str, int]], title: str) -> None:
+    names = [n if len(n) <= 26 else n[:25] + "…" for n, _ in items]
+    y = range(len(items))
+    bars = ax.barh(y, [v for _, v in items], color=ERROR_COLOR, height=0.6)
+    ax.bar_label(bars, padding=4, fontsize=9, color="#333333")
+    ax.set_yticks(list(y))
+    # Имена групп задают пользователи: «$» иначе включил бы разбор формул и уронил график.
+    ax.set_yticklabels(names, fontsize=9, parse_math=False)
+    ax.invert_yaxis()
+    ax.margins(x=0.12)
+    ax.set_ylim(max(len(items), 4) - 0.4, -0.6)
+    ax.set_xticks([])
+    ax.set_title(title, fontsize=11, fontweight="bold", loc="left")
+    for side in ("top", "right", "bottom"):
+        ax.spines[side].set_visible(False)
+
+
+def build_errors_chart(days: int, now: int | None = None,
+                       telegram_id: int | None = None) -> bytes | None:
+    """PNG: ошибки по дням, частые причины и группы. None — ошибок за период нет."""
+    data = error_series(days, now, telegram_id)
+    values = [n for _, n in data["days"]]
+    if not sum(values):
+        return None
+    who = f"Пользователь {telegram_id}" if telegram_id else "Все пользователи"
+    from matplotlib.ticker import MaxNLocator
+    plt = _plt()
+    fig = plt.figure(figsize=(10, 7.5))
+    grid = fig.add_gridspec(2, 2, height_ratios=[1.2, 1])
+    ax = fig.add_subplot(grid[0, :])
+    x = range(len(values))
+    ax.bar(x, values, color=ERROR_COLOR, width=0.7)
+    ax.set_title(f"{who}: ошибки за {days} дн — всего {_fmt_int(sum(values))}",
+                 fontsize=12, fontweight="bold")
+    ax.set_ylabel("Ошибок за день")
+    ax.yaxis.set_major_locator(MaxNLocator(integer=True))
+    ax.set_ylim(bottom=0)
+    ax.set_axisbelow(True)
+    ax.grid(axis="y", linestyle="--", alpha=0.5)
+    step = max(1, -(-len(values) // 15))
+    ax.set_xticks(list(x)[::step])
+    ax.set_xticklabels([d.strftime("%d.%m") for d, _ in data["days"]][::step], fontsize=9)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    _draw_top(fig.add_subplot(grid[1, 0]), data["reasons"], "Частые причины")
+    _draw_top(fig.add_subplot(grid[1, 1]), data["groups"], "Группы с ошибками")
+    fig.tight_layout()
+    buf = BytesIO()
+    fig.savefig(buf, format="png", dpi=130)
+    plt.close(fig)
+    return buf.getvalue()
+
+
 # ─── PDF-отчёт ────────────────────────────────────────────────────────────────
 
 A4_LANDSCAPE = (11.69, 8.27)
@@ -316,7 +405,7 @@ def _pdf_title_page(plt, data: dict, chart_days: int):
     fig.text(0.05, 0.94, head[0], fontsize=18, fontweight="bold")
     fig.text(0.05, 0.895, head[1], fontsize=12)
     fig.text(0.05, 0.86, head[2], fontsize=12)
-    points = daily_series(chart_days, data["now"])
+    points = daily_series(chart_days, data["now"], list(data["names"]))
     if len(points) >= 2:
         ax1 = fig.add_axes([0.08, 0.40, 0.88, 0.40])
         ax2 = fig.add_axes([0.08, 0.15, 0.88, 0.20], sharex=ax1)
@@ -418,12 +507,13 @@ def _pdf_group_pages(plt, data: dict, chart_days: int):
         yield fig
 
 
-def build_pdf(now: int | None = None, chart_days: int = 30) -> bytes | None:
+def build_pdf(now: int | None = None, chart_days: int = 30,
+              telegram_id: int | None = None) -> bytes | None:
     """PDF-отчёт: сводка + общий график, таблица всех групп, мини-графики по группам.
 
     None — если групп нет совсем.
     """
-    data = report_data(now)
+    data = report_data(now, telegram_id)
     if not data["groups"]:
         return None
     plt = _plt()

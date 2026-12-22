@@ -1,17 +1,18 @@
-"""Скачивание видео с TikTok, Likee и VK."""
+"""Скачивание видео с TikTok, Likee, YouTube Shorts и VK."""
 
 import asyncio
+import functools
 import logging
 import os
 import re
 import ssl
 import subprocess
 import tempfile
+import time
 import uuid
 
 import urllib3
 import yt_dlp
-import requests
 from requests import Session
 from requests.adapters import HTTPAdapter
 from urllib3.util.ssl_ import create_urllib3_context
@@ -21,7 +22,26 @@ logger = logging.getLogger(__name__)
 
 MAX_VIDEO_DURATION = 180  # секунд (3 минуты)
 
-# Запасной прокси для TikTok, например socks5h://xray:1080.
+def _env_limit(name: str) -> int | None:
+    """Лимит в секундах из env; не задан, пуст, 0 или мусор — None (без лимита)."""
+    try:
+        value = int(os.getenv(name, "").strip())
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+# Полноценные ролики YouTube (не шортсы): лимит длительности — только если задан
+# в env (по умолчанию без ограничения), и потолок качества — каждый ролик идёт
+# через прокси, а сервер слабый.
+YOUTUBE_VIDEO_MAX_DURATION: int | None = _env_limit("YOUTUBE_VIDEO_MAX_DURATION")
+# Язык звука YouTube: у роликов бывает несколько дорожек (оригинал, автодубляж).
+# Если есть дорожка на этом языке — берём её; нет — обычный выбор yt-dlp. Пусто — не
+# вмешиваться. Код языка — префикс поля language формата (ru, en, ...).
+YOUTUBE_AUDIO_LANG = os.getenv("YOUTUBE_AUDIO_LANG", "ru").strip().lower()
+YOUTUBE_VIDEO_MAX_HEIGHT = int(os.getenv("YOUTUBE_VIDEO_MAX_HEIGHT", "1080"))
+
+# Прокси для скачивания видео (все платформы). Формат: http://user:pass@host:port
 DOWNLOAD_PROXY: str | None = os.getenv("DOWNLOAD_PROXY") or None
 
 
@@ -57,31 +77,97 @@ def _make_session() -> Session:
     return s
 
 
+TMP_ROOT = os.path.join(tempfile.gettempdir(), "vk_parser_bot")
+
+
 def _tmp_path(prefix: str) -> str:
-    d = os.path.join(tempfile.gettempdir(), "vk_parser_bot")
-    os.makedirs(d, exist_ok=True)
-    return os.path.join(d, f"{prefix}_{uuid.uuid4().hex}")
+    os.makedirs(TMP_ROOT, exist_ok=True)
+    return os.path.join(TMP_ROOT, f"{prefix}_{uuid.uuid4().hex}")
+
+
+def sweep_tmp(max_age_hours: float = 12) -> int:
+    """Удалить из TMP_ROOT всё старше max_age_hours. Вернуть число удалённых записей.
+
+    Каждое скачивание через yt-dlp создаёт свою папку (плюс .cache yt-dlp внутри), а
+    планировщик удаляет только итоговый ролик: папки, кеш плеера YouTube и обрывки
+    упавших скачиваний (.part, отдельные дорожки) копились бы в /tmp контейнера —
+    слой контейнера, а не volume, и место на диске сервера уходит незаметно.
+    """
+    import shutil
+    if not os.path.isdir(TMP_ROOT):
+        return 0
+    cutoff = time.time() - max_age_hours * 3600
+    removed = 0
+    for name in os.listdir(TMP_ROOT):
+        path = os.path.join(TMP_ROOT, name)
+        try:
+            if os.path.getmtime(path) >= cutoff:
+                continue
+            if os.path.isdir(path):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                os.remove(path)
+            removed += 1
+        except OSError:
+            pass
+    return removed
 
 
 # ─── Определение платформы ────────────────────────────────────────────────────
 
-_TIKTOK_RE  = re.compile(r"tiktok\.com|vm\.tiktok\.com|vt\.tiktok\.com", re.IGNORECASE)
+# Домен проверяется строго: ссылка приходит из базы источника, и «tiktok.com» где-нибудь в
+# параметрах не должен отправлять бота по чужому (в том числе внутреннему) адресу.
+_TIKTOK_RE  = re.compile(r"https?://(?:[\w-]+\.)*tiktok\.com/", re.IGNORECASE)
 _LIKEE_RE   = re.compile(r"https?://(?:l\.)?likee\.video/", re.IGNORECASE)
 _VK_RE      = re.compile(r"https?://(?:(?:www|m)\.)?vk\.(?:com|ru)/(?:video|clips?)", re.IGNORECASE)
+_YOUTUBE_RE = re.compile(
+    r"https?://(?:(?:www|m)\.)?(?:youtube\.com/(?:shorts/|watch\?|embed/|v/|live/)|youtu\.be/)",
+    re.IGNORECASE,
+)
+
+
+def _prefer_audio_lang(fmt: str, lang: str) -> str:
+    """Селектор формата, который сначала пробует звук на языке lang, потом — как был.
+
+    Берёт первую альтернативу fmt («видео+звук») и вставляет в её звук фильтр
+    language^=lang. Формат без поля language фильтр не проходит и уходит в запасные
+    альтернативы, так что ролик без выбора языка скачивается как раньше.
+    """
+    first = fmt.split("/")[0]
+    if not lang or "+bestaudio[" not in first:
+        return fmt
+    return first.replace("+bestaudio[", f"+bestaudio[language^={lang}][", 1) + "/" + fmt
+
+
+
+
+def is_youtube_long_video(url: str) -> bool:
+    """Полноценный ролик YouTube (watch/youtu.be/…), а не шортс."""
+    return bool(_YOUTUBE_RE.match(url)) and "/shorts/" not in url.lower()
 
 
 def detect_platform(url: str) -> str | None:
-    """Возвращает 'tiktok', 'likee', 'vk' или None."""
-    if _TIKTOK_RE.search(url):
+    """Возвращает 'tiktok', 'likee', 'youtube', 'vk' или None."""
+    if _TIKTOK_RE.match(url):
         return "tiktok"
     if _LIKEE_RE.match(url):
         return "likee"
+    if _YOUTUBE_RE.match(url):
+        return "youtube"
     if _VK_RE.match(url):
         return "vk"
     return None
 
 
-# ─── Универсальный загрузчик через yt-dlp (TikTok) ────────────────────────────
+# ─── Универсальный загрузчик через yt-dlp (TikTok, YouTube Shorts) ────────────
+
+def _youtube_cookies() -> str | None:
+    """cookies.txt для YouTube: при скачивании по одному ролику он часто требует
+    «Sign in to confirm you're not a bot», и без кук это не обойти.
+    YOUTUBE_COOKIES, иначе data/youtube_cookies.txt (см. parser_youtube)."""
+    from parser_youtube import cookies_path
+    return cookies_path()
+
 
 def _download_ytdlp_sync(
     url: str,
@@ -89,19 +175,38 @@ def _download_ytdlp_sync(
     prefix: str,
     default_title: str,
     proxy: str | None = None,
+    h264: bool = True,
 ) -> tuple[str, str]:
-    """None выбирает DOWNLOAD_PROXY, пустая строка отключает прокси."""
+    """proxy: None — прокси по умолчанию (DOWNLOAD_PROXY), "" — без прокси, иначе — он.
+
+    h264=False — не перекодировать не-H.264 здесь: включённая «Обработка» и так
+    кодирует в H.264, второй проход ffmpeg на одном ядре — лишний (если обработка
+    ролик пропустит, scheduler._process догонит ensure_h264 сам).
+    """
     _proxy = DOWNLOAD_PROXY if proxy is None else proxy
-    meta_opts: dict = {"quiet": True, "no_warnings": True}
-    if _proxy is not None:
-        meta_opts["proxy"] = _proxy
+    cookies = None
+    # Полноценный ролик YouTube публикуется обычным видео, а не клипом: H.264 ради
+    # «Клипов» ему не нужен, а перекодировать минуты 1080p на слабом сервере — часы.
+    long_video = prefix == "youtube" and is_youtube_long_video(url)
+    max_duration = YOUTUBE_VIDEO_MAX_DURATION if long_video else MAX_VIDEO_DURATION
+    if prefix == "youtube":
+        # Из России YouTube заблокирован — свой прокси приоритетнее общего.
+        if proxy is None:
+            _proxy = os.getenv("YOUTUBE_PROXY") or DOWNLOAD_PROXY
+        cookies = _youtube_cookies()
+    # Один проход yt-dlp: длительность проверяется фильтром ДО скачивания файла. Раньше
+    # был отдельный extract_info(download=False) — каждый ролик запрашивался у площадки
+    # дважды (лишние запросы к TikTok/YouTube → блокировки по IP, протухание cookies).
+    too_long: list[ValueError] = []
 
-    # Фаза 1: получаем метаданные без скачивания — проверяем длительность
-    with yt_dlp.YoutubeDL(meta_opts) as ydl:
-        meta = ydl.extract_info(url, download=False)
-    _check_duration(meta.get("duration"), MAX_VIDEO_DURATION)
+    def _duration_filter(info, *, incomplete=False):
+        try:
+            _check_duration(info.get("duration"), max_duration)
+        except ValueError as exc:
+            too_long.append(exc)
+            return str(exc)          # непустая строка — yt-dlp не скачивает
+        return None
 
-    # Фаза 2: скачиваем
     tmpdir = save_path or _tmp_path(f"{prefix}_dir")
     os.makedirs(tmpdir, exist_ok=True)
 
@@ -117,11 +222,27 @@ def _download_ytdlp_sync(
         # Отдельный кэш-каталог на каждый вызов — несколько параллельных
         # загрузок не будут конкурировать за один и тот же кэш-файл.
         "cachedir": os.path.join(tmpdir, ".cache"),
+        "match_filter": _duration_filter,
     }
-    if _proxy is not None:
+    if long_video:
+        # Сразу H.264 не выше потолка: и перекодирование не понадобится, и трафик
+        # через прокси ограничен. Нет H.264 — берём что есть, но не выше потолка.
+        h = YOUTUBE_VIDEO_MAX_HEIGHT
+        ydl_opts["format"] = (
+            f"bestvideo[vcodec^=avc1][height<={h}]+bestaudio[ext=m4a]"
+            f"/best[vcodec^=avc1][height<={h}]"
+            f"/bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
+        )
+    if prefix == "youtube" and YOUTUBE_AUDIO_LANG:
+        ydl_opts["format"] = _prefer_audio_lang(ydl_opts["format"], YOUTUBE_AUDIO_LANG)
+    if _proxy is not None:   # "" — явно без прокси, даже если он задан в окружении
         ydl_opts["proxy"] = _proxy
+    if cookies:
+        ydl_opts["cookiefile"] = cookies
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=True)
+        if too_long:
+            raise too_long[0]
         expected = ydl.prepare_filename(info)
 
     title = (info.get("title") or default_title)[:100]
@@ -137,42 +258,96 @@ def _download_ytdlp_sync(
         if not mp4s:
             raise RuntimeError(f"Файл ({prefix}) не был скачан")
         candidate = os.path.join(tmpdir, mp4s[0])
+    if long_video or not h264:
+        return candidate, title
     return _ensure_h264(candidate), title
 
 
+def ensure_h264(path: str) -> str:
+    """Публичная обёртка: перекодировать в H.264, если нужно (см. _ensure_h264)."""
+    return _ensure_h264(path)
+
+
+# Ответы площадок, после которых повторять бессмысленно: ролик удалён, скрыт или закрыт.
+# Такой ролик планировщик помечает недоступным и больше не ставит в план.
 _UNAVAILABLE_MARKERS = (
-    "You do not have permission to view this post",
+    "You do not have permission to view this post",   # TikTok: приватный пост/аккаунт
+    "Video unavailable",                              # YouTube
+    "Private video",
     "This video has been removed",
 )
-# TikTok возвращает этот ответ и для удалённых постов, и при блокировке IP.
+# TikTok (статус 10204) отвечает так и на удалённый, и на закрытый по региону пост. Насовсем
+# считаем, только если уже пробовали через прокси, иначе прокси мог бы помочь.
 _TIKTOK_BLOCKED_MARKER = "Your IP address is blocked from accessing this post"
+# Тот же ответ TikTok шлёт подряд на все ролики аккаунта, закрытого для региона, или когда
+# блокирует сам IP, — поэтому такая причина временная (см. UNAVAILABLE_RETRY_DAYS).
 TIKTOK_BLOCKED_REASON = "TikTok не отдаёт пост (удалён или закрыт для региона)"
 
 
+# TikTok 10231 «Video not available»: ролик скрыт/на модерации/удалён — бывает временным.
+_TIKTOK_10231_MARKER = "status code 10231"
+TIKTOK_HIDDEN_REASON = "TikTok: ролик недоступен (10231)"
+# Ролик длиннее лимита. Для TikTok/шортсов лимит зашит (MAX_VIDEO_DURATION), такой ролик не
+# скачается никогда, а правило брало бы его каждый день (на живом — 17 дней подряд одним и
+# тем же роликом, минус слот в день). Пометка временная: лимит могут поднять.
+_TOO_LONG_MARKER = "Видео слишком длинное"
+TOO_LONG_REASON = "длиннее лимита скачивания"
+
+# Через сколько дней недоступный ролик вернётся в план; у отдельных причин свой срок.
+UNAVAILABLE_RETRY_DAYS = int(os.getenv("UNAVAILABLE_RETRY_DAYS", "7"))
+RETRY_DAYS = {TOO_LONG_REASON: 30}
+
+
 def unavailable_reason(exc: BaseException) -> str | None:
-    """Определить недоступность ролика после завершения скачивания с ретраями."""
-    message = str(exc)
-    if _TIKTOK_BLOCKED_MARKER in message:
+    """Причина, если ошибка скачивания означает «ролик недоступен», иначе None."""
+    text = str(exc)
+    if _TIKTOK_BLOCKED_MARKER in text:
         return TIKTOK_BLOCKED_REASON if DOWNLOAD_PROXY else None
-    return next((marker for marker in _UNAVAILABLE_MARKERS if marker in message), None)
+    if _TIKTOK_10231_MARKER in text:
+        return TIKTOK_HIDDEN_REASON
+    if _TOO_LONG_MARKER in text:
+        return TOO_LONG_REASON
+    for marker in _UNAVAILABLE_MARKERS:
+        if marker in text:
+            return marker
+    return None
 
 
-def _download_tiktok_sync(url: str, save_path: str | None) -> tuple[str, str]:
+def _download_tiktok_sync(url: str, save_path: str | None, h264: bool = True) -> tuple[str, str]:
     try:
-        return _download_ytdlp_sync(url, save_path, "tiktok", "TikTok Video", proxy="")
+        # Сначала напрямую: "" — без прокси (None означало бы DOWNLOAD_PROXY).
+        return _download_ytdlp_sync(url, save_path, "tiktok", "TikTok Video", proxy="", h264=h264)
     except ValueError:
         raise  # видео слишком длинное — прокси не поможет
     except Exception as first_err:
         if not DOWNLOAD_PROXY:
             raise
         logger.warning("TikTok: прямое скачивание не удалось (%s) — повтор через прокси", first_err)
-        return _download_ytdlp_sync(url, save_path, "tiktok", "TikTok Video", proxy=DOWNLOAD_PROXY)
+        return _download_ytdlp_sync(url, save_path, "tiktok", "TikTok Video",
+                                    proxy=DOWNLOAD_PROXY, h264=h264)
 
 
-async def download_tiktok(url: str, save_path: str | None = None) -> tuple[str, str]:
+async def download_tiktok(url: str, save_path: str | None = None,
+                          h264: bool = True) -> tuple[str, str]:
     """Возвращает (путь к файлу, название)."""
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(None, _download_tiktok_sync, url, save_path)
+    return await loop.run_in_executor(None, _download_tiktok_sync, url, save_path, h264)
+
+
+async def download_youtube(url: str, save_path: str | None = None,
+                           h264: bool = True) -> tuple[str, str]:
+    """Скачивает YouTube Shorts (и обычные видео) через yt-dlp.
+
+    Шортсы — лимит MAX_VIDEO_DURATION и H.264 для «Клипов»; полноценные ролики
+    (watch-ссылки) — без перекодирования и без лимита длительности, если не задан
+    YOUTUBE_VIDEO_MAX_DURATION.
+
+    Возвращает (путь к файлу, название)."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        None, functools.partial(_download_ytdlp_sync, url, save_path, "youtube",
+                                "YouTube Video", h264=h264)
+    )
 
 
 # ─── Likee ────────────────────────────────────────────────────────────────────

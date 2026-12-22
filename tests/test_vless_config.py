@@ -265,8 +265,6 @@ class _YDL:
 
     def extract_info(self, url, download=False):
         _YDL.proxies.append(self.opts.get("proxy"))
-        if not download:
-            return {"duration": 30}
         if _YDL.fail_without_proxy and not self.opts.get("proxy"):
             raise RuntimeError("unable to download video data: HTTP Error 403: Forbidden")
         path = self.opts["outtmpl"].replace("%(id)s", "v").replace("%(ext)s", "mp4")
@@ -290,14 +288,14 @@ def tiktok_env(monkeypatch, tmp_path):
 def test_tiktok_tries_direct_first_then_proxy(tiktok_env):
     tiktok_env.setattr(downloader, "DOWNLOAD_PROXY", "socks5h://xray:1080")
     downloader._download_tiktok_sync("https://www.tiktok.com/@a/video/1", None)
-    assert _YDL.proxies == ["", "", "socks5h://xray:1080", "socks5h://xray:1080"]
+    assert _YDL.proxies == ["", "socks5h://xray:1080"]
 
 
 def test_tiktok_direct_success_never_touches_proxy(tiktok_env):
     tiktok_env.setattr(downloader, "DOWNLOAD_PROXY", "socks5h://xray:1080")
     tiktok_env.setattr(_YDL, "fail_without_proxy", False)
     downloader._download_tiktok_sync("https://www.tiktok.com/@a/video/1", None)
-    assert _YDL.proxies == ["", ""]
+    assert _YDL.proxies == [""]
 
 
 def test_tiktok_without_proxy_setting_raises_direct_error(tiktok_env):
@@ -306,10 +304,10 @@ def test_tiktok_without_proxy_setting_raises_direct_error(tiktok_env):
         downloader._download_tiktok_sync("https://www.tiktok.com/@a/video/1", None)
 
 
-def test_default_proxy_applies_to_both_yt_dlp_phases(tiktok_env):
+def test_default_proxy_is_used_when_not_overridden(tiktok_env):
     tiktok_env.setattr(downloader, "DOWNLOAD_PROXY", "socks5h://xray:1080")
     downloader._download_ytdlp_sync("https://www.tiktok.com/@a/video/1", None, "tiktok", "title")
-    assert _YDL.proxies == ["socks5h://xray:1080", "socks5h://xray:1080"]
+    assert _YDL.proxies == ["socks5h://xray:1080"]
 
 
 def test_tiktok_duration_limit_does_not_retry_via_proxy(monkeypatch):
@@ -321,4 +319,5 @@ def test_tiktok_duration_limit_does_not_retry_via_proxy(monkeypatch):
     with pytest.raises(ValueError, match="слишком длинное"):
         downloader._download_tiktok_sync(url, None)
 
-    download.assert_called_once_with(url, None, "tiktok", "TikTok Video", proxy="")
+    download.assert_called_once_with(url, None, "tiktok", "TikTok Video", proxy="",
+                                     h264=True)

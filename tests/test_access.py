@@ -13,10 +13,17 @@ def _update(uid):
     return SimpleNamespace(effective_user=None if uid is None else SimpleNamespace(id=uid))
 
 
-def test_empty_whitelist_allows_everyone(monkeypatch):
+def test_empty_whitelist_allows_only_admins(monkeypatch):
     monkeypatch.setattr(bot, "ALLOWED_IDS", set())
+    monkeypatch.setattr(bot, "ADMIN_IDS", {9})
+    assert bot._is_allowed(9)
+    assert not bot._is_allowed(123)
+    assert not bot._is_allowed(None)
+
+
+def test_star_opens_bot_to_everyone(monkeypatch):
+    monkeypatch.setattr(bot, "ALLOW_EVERYONE", True)
     assert bot._is_allowed(123)
-    assert bot._is_allowed(None)
 
 
 def test_whitelist_allows_listed_and_admins_only(monkeypatch):

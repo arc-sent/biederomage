@@ -1,0 +1,11 @@
+.git
+.env
+.env.*
+data/
+xray/
+tests/
+__pycache__/
+.pytest_cache/
+*.db
+*.key
+*cookies*.txt

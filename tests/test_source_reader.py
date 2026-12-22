@@ -193,3 +193,16 @@ def test_fetch_empty_table(tmp_path):
     make_source_db(path, [])
     result = fetch_candidates(path)
     assert result == []
+
+
+def test_many_excluded_do_not_look_exhausted(tmp_path):
+    """>10 тыс. уже опубликованных не должны выглядеть как «источник исчерпан»."""
+    from conftest import make_source_db
+    from source_reader import fetch_candidates
+    path = str(tmp_path / "big.db")
+    n = 10_500
+    make_source_db(path, [(f"v{i:05d}", "n", f"u{i}", "t", 30, f"2026-01-01 {i:05d}")
+                          for i in range(n)])
+    exclude = {f"v{i:05d}" for i in range(n - 5)}
+    got = fetch_candidates(path, order_dir="ASC", exclude_ids=exclude, limit=3)
+    assert len(got) == 3

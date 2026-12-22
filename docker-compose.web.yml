@@ -1,0 +1,13 @@
+# Подключает бота к сети Caddy, чтобы тот отдавал панель админа по https (порт наружу не нужен).
+# Включается в .env: COMPOSE_FILE=docker-compose.yml:docker-compose.web.yml
+services:
+  bot:
+    networks:
+      default:
+      web:
+        aliases:
+          - baideromega
+networks:
+  web:
+    name: ${CADDY_NETWORK:-csd_default}
+    external: true

@@ -124,6 +124,41 @@ def fetch_group_name(vk_token: str, group_id: int) -> str | None:
     return None
 
 
+def fetch_group_brand(vk_token: str, group_id: int) -> tuple[str | None, str | None]:
+    """(название, ссылка на аватарку 200px) группы — для плашки «Подписаться»."""
+    try:
+        resp = requests.post(
+            "https://api.vk.com/method/groups.getById",
+            data={"access_token": vk_token, "v": VK_API_VERSION, "group_id": group_id,
+                  "fields": "photo_200"},
+            timeout=15,
+        ).json()
+    except Exception as exc:
+        raise VKError(None, f"groups.getById: {exc}", stage="плашка", network=True) from exc
+    if "error" in resp:
+        err = resp["error"]
+        raise VKError(err.get("error_code"), err.get("error_msg", "groups.getById"), stage="плашка")
+    response = resp.get("response")
+    items = response if isinstance(response, list) else (response or {}).get("groups") or []
+    if not items:
+        return None, None
+    g = items[0]
+    photo = g.get("photo_200") or g.get("photo_100")
+    # Заглушка VK «нет аватарки» (camera_200.png) нам не нужна — нарисуем букву.
+    if photo and "/images/camera" in photo:
+        photo = None
+    return g.get("name"), photo
+
+
+def fetch_image(url: str, max_bytes: int = 2_000_000) -> bytes:
+    """Скачать картинку (аватарку группы) с CDN VK."""
+    resp = requests.get(url, timeout=20)
+    resp.raise_for_status()
+    if len(resp.content) > max_bytes:
+        raise ValueError("картинка слишком большая")
+    return resp.content
+
+
 # groups.getById принимает до 500 id за вызов.
 _GROUPS_BATCH = 500
 
@@ -140,10 +175,12 @@ def fetch_groups_members(vk_token: str, group_ids: list[int]) -> dict[int, tuple
     for i in range(0, len(ids), _GROUPS_BATCH):
         chunk = ids[i:i + _GROUPS_BATCH]
         try:
-            resp = requests.get(
+            # POST с телом, а не GET с params: при сетевой ошибке requests кладёт
+            # URL с query-строкой в текст исключения, и токен утёк бы в логи.
+            resp = requests.post(
                 "https://api.vk.com/method/groups.getById",
-                params={"access_token": vk_token, "v": VK_API_VERSION,
-                        "group_ids": ",".join(map(str, chunk)), "fields": "members_count"},
+                data={"access_token": vk_token, "v": VK_API_VERSION,
+                      "group_ids": ",".join(map(str, chunk)), "fields": "members_count"},
                 timeout=20,
             ).json()
         except Exception as exc:

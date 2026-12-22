@@ -7,12 +7,14 @@
     vk_groups        — целевые VK-группы; каждая привязана к одному аккаунту;
                        не больше MAX_GROUPS_PER_USER на пользователя
     sources          — источники видео (путь к БД парсера + фильтр по нику, либо
-                       TikTok-аккаунт, который бот парсит сам)
+                       аккаунт, который бот парсит сам; platform =
+                       tiktok/youtube/youtube_videos)
     rules            — правило = пара (источник → группа) + настройки публикации
     published        — что уже опубликовано по каждому правилу (дедуп)
     scheduled_posts  — запланированные публикации (переживают рестарт бота)
     settings         — глобальные настройки бота (ключ→значение), переживают рестарт
-    error_logs       — журнал ошибок для /errors и админ-панели
+    error_logs       — журнал ошибок для /errors (хранится ERROR_RETENTION_DAYS)
+    error_stats      — число ошибок по дням для графиков (хранится ERROR_STATS_DAYS)
     group_metrics    — снимки числа подписчиков VK-групп (/metrics, история роста)
 """
 
@@ -28,7 +30,7 @@ os.makedirs(DATA_DIR, exist_ok=True)
 DB_PATH = os.path.join(DATA_DIR, "autopost.db")
 
 # Сколько VK-групп может завести один пользователь.
-MAX_GROUPS_PER_USER = int(os.getenv("MAX_GROUPS_PER_USER", "30"))
+MAX_GROUPS_PER_USER = int(os.getenv("MAX_GROUPS_PER_USER", "40"))
 
 
 class GroupLimitError(Exception):
@@ -46,11 +48,30 @@ def _connect() -> sqlite3.Connection:
 
 def init_db() -> None:
     with _connect() as conn:
+        had_error_stats = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'error_stats'").fetchone()
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS users (
                 telegram_id INTEGER PRIMARY KEY,
-                vk_token    TEXT    -- устарело; хранится только для миграции
+                vk_token    TEXT,   -- устарело; хранится только для миграции
+                username    TEXT,
+                name        TEXT,
+                first_seen  INTEGER,
+                last_seen   INTEGER
+            );
+
+            -- Выдаёт админ (subscriptions.py). Лимиты — копия тарифа на момент выдачи.
+            CREATE TABLE IF NOT EXISTS subscriptions (
+                telegram_id    INTEGER PRIMARY KEY,
+                plan           TEXT NOT NULL,
+                max_groups     INTEGER NOT NULL,
+                videos_per_day INTEGER NOT NULL,
+                expires_at     INTEGER NOT NULL,
+                granted_at     INTEGER NOT NULL,
+                granted_by     INTEGER NOT NULL,
+                notified       INTEGER NOT NULL DEFAULT 0,  -- 1 скоро конец, 2 закончилась
+                FOREIGN KEY (telegram_id) REFERENCES users(telegram_id) ON DELETE CASCADE
             );
 
             CREATE TABLE IF NOT EXISTS vk_accounts (
@@ -101,6 +122,7 @@ def init_db() -> None:
                 order_dir      TEXT NOT NULL DEFAULT 'old',
                 enabled        INTEGER NOT NULL DEFAULT 1,
                 allow_repost   INTEGER NOT NULL DEFAULT 0,
+                banner         TEXT,
                 FOREIGN KEY (telegram_id) REFERENCES users(telegram_id)  ON DELETE CASCADE,
                 FOREIGN KEY (source_id)   REFERENCES sources(id)         ON DELETE CASCADE,
                 FOREIGN KEY (group_id)    REFERENCES vk_groups(id)       ON DELETE CASCADE,
@@ -172,6 +194,17 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_error_logs_user
                 ON error_logs (telegram_id, created_at DESC);
 
+            -- Счётчик переживает чистку журнала: графикам ошибок нужны 90 дней.
+            CREATE TABLE IF NOT EXISTS error_stats (
+                day           TEXT NOT NULL,              -- YYYY-MM-DD по Москве
+                telegram_id   INTEGER NOT NULL,
+                reason        TEXT NOT NULL,
+                vk_group_id   INTEGER NOT NULL DEFAULT 0, -- 0 — ошибка без группы
+                vk_group_name TEXT,
+                cnt           INTEGER NOT NULL,
+                PRIMARY KEY (day, telegram_id, reason, vk_group_id)
+            );
+
             -- Снимки по vk_group_id, а не по строке vk_groups: история переживает
             -- удаление/повторное добавление группы и не дублируется у разных юзеров.
             CREATE TABLE IF NOT EXISTS group_metrics (
@@ -186,12 +219,22 @@ def init_db() -> None:
                 ON group_metrics (vk_group_id, captured_at);
             """
         )
+        if not had_error_stats:
+            _count_errors_into_stats(conn, "1")   # перенести то, что уже есть в журнале
 
         # ── Миграции старых схем ──────────────────────────────────────────────
+        user_cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)")}
+        for col, kind in (("username", "TEXT"), ("name", "TEXT"),
+                          ("first_seen", "INTEGER"), ("last_seen", "INTEGER")):
+            if col not in user_cols:
+                conn.execute(f"ALTER TABLE users ADD COLUMN {col} {kind}")
 
         rule_cols = {row[1] for row in conn.execute("PRAGMA table_info(rules)")}
         if "allow_repost" not in rule_cols:
             conn.execute("ALTER TABLE rules ADD COLUMN allow_repost INTEGER NOT NULL DEFAULT 0")
+        # Настройки анимированной плашки «Подписаться» (JSON, см. banner.parse_config).
+        if "banner" not in rule_cols:
+            conn.execute("ALTER TABLE rules ADD COLUMN banner TEXT")
 
         src_cols = {row[1] for row in conn.execute("PRAGMA table_info(sources)")}
         for col, defn in [
@@ -237,7 +280,7 @@ def init_db() -> None:
             conn.execute("ALTER TABLE sources_new RENAME TO sources")
             conn.execute("PRAGMA foreign_keys = ON")
 
-        # Платформа источника-аккаунта; в этом боте всегда TikTok.
+        # Платформа источника-аккаунта (tiktok/youtube/youtube_videos). Все старые — TikTok.
         # Идёт после пересборки sources: та копирует только известные ей колонки.
         src_cols = {row[1] for row in conn.execute("PRAGMA table_info(sources)")}
         if "platform" not in src_cols:
@@ -334,6 +377,121 @@ def init_db() -> None:
 def ensure_user(telegram_id: int) -> None:
     with _connect() as conn:
         conn.execute("INSERT OR IGNORE INTO users (telegram_id) VALUES (?)", (telegram_id,))
+
+
+def touch_user(telegram_id: int, username: str | None, name: str | None) -> bool:
+    """Запомнить имя и время визита. True — пользователь пришёл впервые."""
+    now = int(time.time())
+    with _connect() as conn:
+        is_new = not conn.execute(
+            "SELECT 1 FROM users WHERE telegram_id = ?", (telegram_id,)).fetchone()
+        conn.execute(
+            """
+            INSERT INTO users (telegram_id, username, name, first_seen, last_seen)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(telegram_id) DO UPDATE SET
+                username = excluded.username, name = excluded.name,
+                first_seen = COALESCE(first_seen, excluded.first_seen),
+                last_seen = excluded.last_seen
+            """, (telegram_id, username, name, now, now))
+    return is_new
+
+
+def get_user(telegram_id: int) -> sqlite3.Row | None:
+    with _connect() as conn:
+        return conn.execute(
+            "SELECT telegram_id, username, name, first_seen, last_seen FROM users "
+            "WHERE telegram_id = ?", (telegram_id,)).fetchone()
+
+
+def get_users_overview(posts_since: int, errors_since_day: str) -> list[sqlite3.Row]:
+    """Все пользователи с подпиской и счётчиками — для списка в мини-аппе."""
+    with _connect() as conn:
+        return conn.execute(
+            """
+            SELECT u.telegram_id, u.username, u.name, u.first_seen, u.last_seen,
+                   s.plan, s.max_groups, s.videos_per_day, s.expires_at,
+                   (SELECT COUNT(*) FROM vk_groups g WHERE g.telegram_id = u.telegram_id) AS groups,
+                   (SELECT COUNT(*) FROM rules r
+                     WHERE r.telegram_id = u.telegram_id AND r.enabled = 1) AS rules,
+                   (SELECT COUNT(*) FROM published p JOIN rules r ON r.id = p.rule_id
+                     WHERE r.telegram_id = u.telegram_id AND p.published_at >= ?) AS posts,
+                   (SELECT COALESCE(SUM(e.cnt), 0) FROM error_stats e
+                     WHERE e.telegram_id = u.telegram_id AND e.day >= ?) AS errors
+            FROM users u LEFT JOIN subscriptions s ON s.telegram_id = u.telegram_id
+            ORDER BY u.telegram_id
+            """, (posts_since, errors_since_day)).fetchall()
+
+
+# ─── Подписки (см. subscriptions.py) ──────────────────────────────────────────
+
+def get_subscription(telegram_id: int) -> sqlite3.Row | None:
+    with _connect() as conn:
+        return conn.execute(
+            "SELECT * FROM subscriptions WHERE telegram_id = ?", (telegram_id,)).fetchone()
+
+
+def get_subscriptions() -> list[sqlite3.Row]:
+    with _connect() as conn:
+        return conn.execute("SELECT * FROM subscriptions ORDER BY expires_at").fetchall()
+
+
+def save_subscription(telegram_id: int, plan: str, max_groups: int, videos_per_day: int,
+                      expires_at: int, granted_by: int) -> None:
+    ensure_user(telegram_id)
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO subscriptions (telegram_id, plan, max_groups, videos_per_day,
+                                       expires_at, granted_at, granted_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(telegram_id) DO UPDATE SET
+                plan = excluded.plan, max_groups = excluded.max_groups,
+                videos_per_day = excluded.videos_per_day, expires_at = excluded.expires_at,
+                granted_at = excluded.granted_at, granted_by = excluded.granted_by, notified = 0
+            """, (telegram_id, plan, max_groups, videos_per_day, expires_at,
+                  int(time.time()), granted_by))
+
+
+def expire_subscription(telegram_id: int) -> None:
+    """Закончить сейчас. notified = 2: админ отключил сам, напоминание не нужно."""
+    with _connect() as conn:
+        conn.execute("UPDATE subscriptions SET expires_at = MIN(expires_at, ?), notified = 2 "
+                     "WHERE telegram_id = ?", (int(time.time()), telegram_id))
+
+
+def set_subscription_notified(telegram_id: int, level: int) -> None:
+    with _connect() as conn:
+        conn.execute("UPDATE subscriptions SET notified = ? WHERE telegram_id = ?",
+                     (level, telegram_id))
+
+
+def group_limit(telegram_id: int) -> int:
+    """Сколько групп можно пользователю: по подписке, без неё — общий лимит."""
+    sub = get_subscription(telegram_id)
+    return min(sub["max_groups"], MAX_GROUPS_PER_USER) if sub else MAX_GROUPS_PER_USER
+
+
+def count_group_posts_between(group_id: int, start_ts: int, end_ts: int,
+                              *, scheduled: bool = True) -> int:
+    """Посты группы (vk_groups.id) за период по всем её правилам: вышедшие и, если надо, в очереди."""
+    with _connect() as conn:
+        n = conn.execute(
+            "SELECT COUNT(*) FROM published p JOIN rules r ON r.id = p.rule_id "
+            "WHERE r.group_id = ? AND p.published_at >= ? AND p.published_at < ?",
+            (group_id, start_ts, end_ts)).fetchone()[0]
+        if scheduled:
+            n += conn.execute(
+                "SELECT COUNT(*) FROM scheduled_posts p JOIN rules r ON r.id = p.rule_id "
+                "WHERE r.group_id = ? AND p.publish_at >= ? AND p.publish_at < ?",
+                (group_id, start_ts, end_ts)).fetchone()[0]
+    return n
+
+
+def delete_future_posts(telegram_id: int, after_ts: int) -> int:
+    with _connect() as conn:
+        return conn.execute("DELETE FROM scheduled_posts WHERE telegram_id = ? AND publish_at > ?",
+                            (telegram_id, after_ts)).rowcount
 
 
 # ─── VK-аккаунты ──────────────────────────────────────────────────────────────
@@ -447,9 +605,12 @@ def count_groups(telegram_id: int) -> int:
 def add_group(telegram_id: int, vk_group_id: int, name: str, account_id: int) -> None:
     """Добавить группу (или обновить уже существующую — она в лимит не считается заново).
 
-    Бросает GroupLimitError, если новая группа превысила бы MAX_GROUPS_PER_USER.
+    Бросает GroupLimitError, если новая группа превысила бы group_limit.
     """
+    limit = group_limit(telegram_id)
     with _connect() as conn:
+        # Блокировка до подсчёта: два одновременных добавления не обойдут лимит.
+        conn.execute("BEGIN IMMEDIATE")
         exists = conn.execute(
             "SELECT 1 FROM vk_groups WHERE telegram_id = ? AND vk_group_id = ?",
             (telegram_id, vk_group_id),
@@ -458,9 +619,9 @@ def add_group(telegram_id: int, vk_group_id: int, name: str, account_id: int) ->
             count = conn.execute(
                 "SELECT COUNT(*) FROM vk_groups WHERE telegram_id = ?", (telegram_id,)
             ).fetchone()[0]
-            if count >= MAX_GROUPS_PER_USER:
+            if count >= limit:
                 raise GroupLimitError(
-                    f"Не больше {MAX_GROUPS_PER_USER} групп на пользователя"
+                    f"Не больше {limit} групп на пользователя"
                 )
         conn.execute(
             """
@@ -505,13 +666,16 @@ def get_source(source_id: int) -> sqlite3.Row | None:
 def add_source(
     telegram_id: int, name: str, db_path: str, username: str | None,
     *, kind: str = "db", account: str | None = None, account_id: int | None = None,
+    platform: str = "tiktok",
 ) -> int:
+    """platform — только для kind='account': 'tiktok', 'youtube' (шортсы)
+    или 'youtube_videos' (полноценные ролики канала)."""
     with _connect() as conn:
         cur = conn.execute(
             "INSERT INTO sources "
-            "(telegram_id, name, db_path, username, kind, account, account_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (telegram_id, name, db_path, username, kind, account, account_id),
+            "(telegram_id, name, db_path, username, kind, account, account_id, platform) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (telegram_id, name, db_path, username, kind, account, account_id, platform),
         )
         return cur.lastrowid
 
@@ -637,7 +801,7 @@ def add_rule(
 def update_rule(rule_id: int, **fields) -> None:
     allowed = {
         "videos_per_day", "slots", "description",
-        "min_duration", "max_duration", "order_dir", "enabled", "allow_repost",
+        "min_duration", "max_duration", "order_dir", "enabled", "allow_repost", "banner",
     }
     sets, values = [], []
     for key, value in fields.items():
@@ -865,15 +1029,50 @@ def delete_template(template_id: int) -> None:
 _TOKEN_PATTERNS = [
     (re.compile(r"access_token=[^&\s\"'}]+"), "access_token=***"),
     (re.compile(r"vk1\.a\.[A-Za-z0-9._\-]+"), "vk1.a.***"),
+    (re.compile(r"\b[0-9a-f]{85}\b"), "***"),                          # старый токен VK
+    (re.compile(r"(?<!\d)\d{6,}:[A-Za-z0-9_-]{30,}"), "***"),               # токен Telegram-бота
+    (re.compile(r"\bvless://[^\s\"']+", re.IGNORECASE), "vless://***"),
+    (re.compile(r"([a-z0-9+.-]+://)[^/\s:@]+:[^/\s@]+@", re.IGNORECASE), r"\1***@"),  # прокси
 ]
 
 
-def _sanitize(text: str | None) -> str | None:
+def sanitize(text: str | None) -> str | None:
+    """Убрать секреты из текста: журнал ошибок, логи и сообщения пользователю."""
     if not text:
         return text
     for pattern, repl in _TOKEN_PATTERNS:
         text = pattern.sub(repl, text)
     return text
+
+
+ERROR_STATS_DAYS = 90
+
+
+def _count_errors_into_stats(conn, where: str) -> None:
+    """Прибавить ошибки журнала (where) к дневным счётчикам. Причина — код VK или этап."""
+    conn.execute(
+        f"""
+        INSERT INTO error_stats (day, telegram_id, reason, vk_group_id, vk_group_name, cnt)
+        SELECT date(created_at, 'unixepoch', '+3 hours'), telegram_id,
+               CASE WHEN error_code IS NOT NULL THEN 'VK, код ' || error_code
+                    ELSE COALESCE(stage, 'прочее') END,
+               COALESCE(vk_group_id, 0), MAX(vk_group_name), COUNT(*)
+        FROM error_logs WHERE {where}
+        GROUP BY 1, 2, 3, 4
+        ON CONFLICT (day, telegram_id, reason, vk_group_id) DO UPDATE SET
+            cnt = cnt + excluded.cnt,
+            vk_group_name = COALESCE(excluded.vk_group_name, vk_group_name)
+        """
+    )
+
+
+def get_error_stats(since_day: str, telegram_id: int | None = None) -> list[sqlite3.Row]:
+    """Счётчики ошибок с since_day (YYYY-MM-DD): всех пользователей или одного."""
+    with _connect() as conn:
+        return conn.execute(
+            "SELECT * FROM error_stats WHERE day >= ? AND (? IS NULL OR telegram_id = ?) "
+            "ORDER BY day", (since_day, telegram_id, telegram_id),
+        ).fetchall()
 
 
 def log_error(
@@ -892,11 +1091,12 @@ def log_error(
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    telegram_id, int(time.time()), stage, platform, _sanitize(url),
+                    telegram_id, int(time.time()), stage, platform, sanitize(url),
                     vk_group_id, vk_group_name, error_code,
-                    _sanitize(message), _sanitize(traceback),
+                    sanitize(message), sanitize(traceback),
                 ),
             )
+            _count_errors_into_stats(conn, "id = last_insert_rowid()")
     except Exception:
         pass
 
@@ -947,6 +1147,8 @@ def count_users_with_errors() -> int:
 def cleanup_old_errors(days: int) -> int:
     cutoff = int(time.time()) - days * 86400
     with _connect() as conn:
+        conn.execute("DELETE FROM error_stats WHERE day < date('now', '+3 hours', ?)",
+                     (f"-{ERROR_STATS_DAYS} days",))
         cur = conn.execute("DELETE FROM error_logs WHERE created_at < ?", (cutoff,))
         return cur.rowcount
 
@@ -1010,8 +1212,9 @@ def get_first_metric(vk_group_id: int) -> sqlite3.Row | None:
         ).fetchone()
 
 
-def count_published_to_vk_group(vk_group_id: int, start_ts: int, end_ts: int) -> int:
-    """Сколько роликов ушло в VK-группу за период (по всем правилам и юзерам)."""
+def count_published_to_vk_group(vk_group_id: int, start_ts: int, end_ts: int,
+                                telegram_id: int | None = None) -> int:
+    """Сколько роликов ушло в VK-группу за период (по всем правилам; всех юзеров или одного)."""
     with _connect() as conn:
         row = conn.execute(
             """
@@ -1020,7 +1223,8 @@ def count_published_to_vk_group(vk_group_id: int, start_ts: int, end_ts: int) ->
             JOIN rules r     ON r.id = p.rule_id
             JOIN vk_groups g ON g.id = r.group_id
             WHERE g.vk_group_id = ? AND p.published_at >= ? AND p.published_at < ?
+              AND (? IS NULL OR g.telegram_id = ?)
             """,
-            (vk_group_id, start_ts, end_ts),
+            (vk_group_id, start_ts, end_ts, telegram_id, telegram_id),
         ).fetchone()
     return row["c"] if row else 0

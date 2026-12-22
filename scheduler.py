@@ -17,11 +17,13 @@ from time import monotonic
 
 import pytz
 
+import banner
 import db
+import subscriptions
 import video_processor
 from downloader import (
-    detect_platform, download_tiktok, download_likee, download_vk,
-    unavailable_reason,
+    detect_platform, download_tiktok, download_likee, download_youtube, download_vk,
+    unavailable_reason, RETRY_DAYS, UNAVAILABLE_RETRY_DAYS, sweep_tmp, ensure_h264,
 )
 from vk import VKError, VK_RETRYABLE_ERROR_CODES, upload_to_vk
 
@@ -30,7 +32,7 @@ MOSCOW_TZ = pytz.timezone("Europe/Moscow")
 
 # ─── Настройки из окружения ───────────────────────────────────────────────────
 VK_PUBLISH_CONCURRENCY = int(os.getenv("VK_PUBLISH_CONCURRENCY", "1"))
-VK_PUBLISH_RETRIES = int(os.getenv("VK_PUBLISH_RETRIES", "3"))
+VK_PUBLISH_RETRIES = max(1, int(os.getenv("VK_PUBLISH_RETRIES", "3")))
 VK_RETRY_BASE_DELAY = float(os.getenv("VK_RETRY_BASE_DELAY", "3"))
 VK_FLOOD_RETRY_DELAY = float(os.getenv("VK_FLOOD_RETRY_DELAY", "120"))
 VK_FLOOD_RETRIES = int(os.getenv("VK_FLOOD_RETRIES", "3"))
@@ -45,14 +47,52 @@ DAILY_PLAN_MINUTE = int(os.getenv("DAILY_PLAN_MINUTE", "5"))
 PUBLISH_PAUSE_RECHECK_SECONDS = int(os.getenv("PUBLISH_PAUSE_RECHECK_SECONDS", "60"))
 REPLACEMENT_DELAY_SECONDS = int(os.getenv("REPLACEMENT_DELAY_SECONDS", "60"))
 MAX_REPLACEMENTS_IN_ROW = int(os.getenv("MAX_REPLACEMENTS_IN_ROW", "2"))
-UNAVAILABLE_RETRY_DAYS = int(os.getenv("UNAVAILABLE_RETRY_DAYS", "7"))
+# Восстановление очереди после простоя (бот лежал, диск был полон): посты, просроченные
+# больше чем на столько часов, не публикуем — их место займёт план на сегодня
+# (видео не помечается опубликованным и вернётся в план). Иначе после рестарта все
+# сотни просроченных постов ушли бы в VK разом: flood control и квота «N в день» × дни.
+STALE_POST_HOURS = float(os.getenv("STALE_POST_HOURS", "3"))
+# Недавно просроченные публикуем не залпом, а с таким интервалом друг за другом.
+RESTORE_STAGGER_SECONDS = int(os.getenv("RESTORE_STAGGER_SECONDS", "90"))
 _dead_streak: dict[int, int] = {}
 # Автодопарсинг истории: держим запас невыложенных кандидатов на столько дневных
 # норм вперёд; если меньше — углубляемся в историю (не больше N проходов за раз).
 BACKLOG_DAYS = int(os.getenv("BACKLOG_DAYS", "3"))
 DEEPEN_MAX_PASSES = int(os.getenv("DEEPEN_MAX_PASSES", "3"))
 
-PLATFORM_LABELS = {"tiktok": "TikTok", "likee": "Likee", "vk": "VK"}
+
+# Ошибки (причины, traceback, /errors) видят только админы; остальным — нейтральный текст.
+ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x}
+
+
+def is_admin(telegram_id: int | None) -> bool:
+    return telegram_id in ADMIN_IDS
+
+
+# Единственный, кому доступны пользователи и подписки: панель, /users, /grant.
+OWNER_ID = 968500846
+
+
+def is_owner(telegram_id: int) -> bool:
+    """Владелец — один человек; остальным админам панель закрыта."""
+    return telegram_id == OWNER_ID and is_admin(telegram_id)
+
+
+def subscription_of(telegram_id: int):
+    """Подписка, чьи срок и лимиты надо соблюдать. None — ограничений нет (админ/белый список)."""
+    return None if is_admin(telegram_id) else db.get_subscription(telegram_id)
+
+
+def owner_active(telegram_id: int) -> bool:
+    """Публиковать и парсить ли для пользователя: нет, только если его подписка истекла."""
+    sub = subscription_of(telegram_id)
+    return sub is None or subscriptions.is_active(sub)
+
+
+def _group_in_limit(sub, telegram_id: int, group_id: int) -> bool:
+    """После перехода на меньший тариф работают первые max_groups групп, остальные ждут."""
+    return group_id in [g["id"] for g in db.get_groups(telegram_id)][:sub["max_groups"]]
+
 
 # ─── Глобальная пауза публикации (/stop, /startBot) ───────────────────────────
 # Хранится в db.settings — переживает рестарт, читается планировщиком в _publish_job.
@@ -100,12 +140,15 @@ def _account_semaphore(account_id: int) -> asyncio.Semaphore:
 
 # ─── Скачивание видео по ссылке ───────────────────────────────────────────────
 
-async def _download(url: str, vk_token: str | None) -> tuple[str, str]:
+async def _download(url: str, vk_token: str | None, h264: bool = True) -> tuple[str, str]:
+    """h264=False — не перекодировать в H.264 при скачивании (это сделает «Обработка»)."""
     platform = detect_platform(url)
     if platform == "tiktok":
-        return await download_tiktok(url, None)
+        return await download_tiktok(url, None, h264=h264)
     if platform == "likee":
         return await download_likee(url)
+    if platform == "youtube":
+        return await download_youtube(url, None, h264=h264)
     if platform == "vk":
         return await download_vk(url, vk_token)
     raise ValueError(f"Не удалось определить платформу по ссылке: {url}")
@@ -115,7 +158,8 @@ async def _download(url: str, vk_token: str | None) -> tuple[str, str]:
 
 async def _process(file_path: str, telegram_id: int, *, url: str | None = None,
                    platform: str | None = None, vk_group_id: int | None = None,
-                   vk_group_name: str | None = None) -> tuple[str, str]:
+                   vk_group_name: str | None = None, banner_job=None,
+                   h264_pending: bool = False) -> tuple[str, str]:
     """Прогнать скачанный ролик через video_processor согласно настройке.
 
     Возвращает (путь для публикации, пометка для уведомления владельцу).
@@ -124,34 +168,72 @@ async def _process(file_path: str, telegram_id: int, *, url: str | None = None,
     единственное ядро одновременно. Любой сбой обработки НЕ срывает публикацию —
     уходит оригинал, а ошибка попадает в /errors.
     """
+    path, note, done = await _render(file_path, telegram_id, url=url, platform=platform,
+                                     vk_group_id=vk_group_id, vk_group_name=vk_group_name,
+                                     banner_job=banner_job)
+    if h264_pending and not done:
+        # Скачали без перекода в H.264 в расчёте на «Обработку», а она ролик не
+        # перекодировала (длинный, сбой) — догоняем, иначе VK положит его не в «Клипы».
+        loop = asyncio.get_running_loop()
+        path = await loop.run_in_executor(None, ensure_h264, path)
+    return path, note
+
+
+async def _render(file_path: str, telegram_id: int, *, url, platform, vk_group_id,
+                  vk_group_name, banner_job) -> tuple[str, str, bool]:
+    """(путь, пометка, перекодирован ли ролик в H.264 этим проходом)."""
     mode = db.get_setting(video_processor.SETTING_MODE, video_processor.OFF)
-    if not video_processor.is_enabled(mode):
-        return file_path, ""
+    if not video_processor.is_enabled(mode) and banner_job is None:
+        return file_path, "", False
     downscale = db.get_setting(video_processor.SETTING_DOWNSCALE, "0") == "1"
 
     loop = asyncio.get_running_loop()
     try:
         async with _process_semaphore():
-            new_path, status, detail = await loop.run_in_executor(
-                None, video_processor.process_video, file_path, mode, downscale
+            new_path, status, detail, warnings = await loop.run_in_executor(
+                None, video_processor.render_video, file_path, mode, downscale, banner_job
             )
     except Exception as exc:  # сам вызов не должен ронять публикацию
         logger.exception("Обработка видео: непредвиденный сбой")
         _record_error(telegram_id, exc, stage="обработка видео", platform=platform,
                       url=url, vk_group_id=vk_group_id, vk_group_name=vk_group_name)
-        return file_path, "⚠️ обработка не удалась — оригинал (см. /errors)"
+        return file_path, "⚠️ обработка не удалась — оригинал (см. /errors)", False
+
+    # Плашка не удалась — ролик всё равно уходит (без неё), а причина — в /errors.
+    for warning in warnings:
+        _record_error(telegram_id, RuntimeError(warning), stage="плашка", platform=platform,
+                      url=url, vk_group_id=vk_group_id, vk_group_name=vk_group_name)
+    warn_note = "\n⚠️ плашка не наложена (см. /errors)" if warnings else ""
 
     if status == "done":
         video_processor.cleanup(file_path)  # исходник больше не нужен
-        return new_path, f"🎬 {detail}"
+        return new_path, f"🎬 {detail}{warn_note}", True
     if status == "skipped":
-        return file_path, f"🎬 без обработки ({detail})"
+        if not video_processor.is_enabled(mode):  # обработка выключена, не вышла только плашка
+            return file_path, f"🎬 {detail}{warn_note}", False
+        return file_path, f"🎬 без обработки ({detail}){warn_note}", False
     if status == "failed":
         _record_error(telegram_id, RuntimeError(detail), stage="обработка видео",
                       platform=platform, url=url, vk_group_id=vk_group_id,
                       vk_group_name=vk_group_name)
-        return file_path, "⚠️ обработка не удалась — оригинал (см. /errors)"
-    return file_path, ""
+        return file_path, "⚠️ обработка не удалась — оригинал (см. /errors)", False
+    return file_path, "", False
+
+
+def _banner_job(rule_id: int, vk_token: str | None, vk_group_id: int, group_name: str):
+    """BannerJob, если у правила включена плашка, иначе None."""
+    try:  # настройки плашки не должны срывать публикацию
+        rule = db.get_rule(rule_id)
+        cfg = banner.parse_config(rule["banner"]) if rule else None
+    except Exception:
+        logger.exception("Плашка: не удалось прочитать настройки правила %s", rule_id)
+        return None
+    if not cfg:
+        return None
+    if not cfg["enabled"]:
+        return None
+    return banner.BannerJob(cfg=cfg, vk_token=vk_token, vk_group_id=vk_group_id,
+                            group_name=group_name)
 
 
 # ─── Публикация с семафором и ретраями ────────────────────────────────────────
@@ -227,10 +309,15 @@ def parse_slots(slots_csv: str) -> list[int]:
 def _publish_window(now: datetime) -> tuple[datetime, datetime]:
     """Окно равномерной раскладки: сегодняшнее (PUBLISH_WINDOW_START_HOUR..END_HOUR),
     если в нём ещё есть будущее время, иначе — окно завтрашнего дня целиком."""
+    start_h, end_h = PUBLISH_WINDOW_START_HOUR, PUBLISH_WINDOW_END_HOUR
+    if not 0 <= start_h < end_h <= 24:
+        # Мусор в env (END=24 раньше ронял datetime, START>=END давал время до начала окна).
+        logger.warning("Окно публикации %s..%s некорректно — беру 9..22", start_h, end_h)
+        start_h, end_h = 9, 22
+
     def window_for(date):
-        start = MOSCOW_TZ.localize(datetime(date.year, date.month, date.day, PUBLISH_WINDOW_START_HOUR))
-        end = MOSCOW_TZ.localize(datetime(date.year, date.month, date.day, PUBLISH_WINDOW_END_HOUR))
-        return start, end
+        midnight = MOSCOW_TZ.localize(datetime(date.year, date.month, date.day))
+        return midnight + timedelta(hours=start_h), midnight + timedelta(hours=end_h)
 
     today = now.date()
     start, end = window_for(today)
@@ -262,9 +349,9 @@ def compute_publish_times(total: int, already: int, count: int, now: datetime) -
 
 # ─── Планирование правила ─────────────────────────────────────────────────────
 
-def _schedule_post_job(job_queue, post_row) -> None:
-    """Поставить одну запланированную публикацию в job_queue."""
-    when = datetime.fromtimestamp(post_row["publish_at"], tz=MOSCOW_TZ)
+def _schedule_post_job(job_queue, post_row, when: datetime | None = None) -> None:
+    """Поставить одну запланированную публикацию в job_queue (when — переопределить время)."""
+    when = when or datetime.fromtimestamp(post_row["publish_at"], tz=MOSCOW_TZ)
     now = datetime.now(MOSCOW_TZ)
     if when < now:
         when = now + timedelta(seconds=5)
@@ -290,14 +377,24 @@ def plan_rule(job_queue, rule) -> int:
     start_ts, end_ts = int(day_start.timestamp()), int(day_end.timestamp())
     already = (db.count_scheduled_between(rule_id, start_ts, end_ts)
                + db.count_published_between(rule_id, start_ts, end_ts))
-    remaining = rule["videos_per_day"] - already
+    per_day = rule["videos_per_day"]
+    sub = subscription_of(rule["telegram_id"])
+    if sub:
+        if not subscriptions.is_active(sub) or not _group_in_limit(
+                sub, rule["telegram_id"], rule["group_id"]):
+            return 0
+        per_day = min(per_day, sub["videos_per_day"])
+    remaining = per_day - already
+    if sub:   # тариф ограничивает группу целиком, а правил на неё может быть несколько
+        remaining = min(remaining, sub["videos_per_day"]
+                        - db.count_group_posts_between(rule["group_id"], start_ts, end_ts))
     if remaining <= 0:
         return 0
 
     # Равномерная раскладка: окно делится на videos_per_day интервалов, этот
     # прогон забирает следующие `remaining` (продолжая с индекса `already`) —
     # повторные прогоны/рестарты в пределах дня не задваивают и не кучкуются.
-    times = compute_publish_times(rule["videos_per_day"], already, remaining, now)
+    times = compute_publish_times(per_day, already, remaining, now)
     if not times:
         return 0
 
@@ -385,12 +482,25 @@ def schedule_test_now(job_queue, rule_id: int) -> tuple[bool, str]:
         return False, "Правило не найдено."
     if not rule["account_id"] or not db.get_vk_token_by_account(rule["account_id"]):
         return False, "Сначала задай VK токен для аккаунта этой группы."
+    sub = subscription_of(rule["telegram_id"])
+    if sub:
+        if not subscriptions.is_active(sub):
+            return False, "Подписка закончилась."
+        if not _group_in_limit(sub, rule["telegram_id"], rule["group_id"]):
+            return False, "Эта группа не входит в лимит тарифа."
+        day = datetime.now(MOSCOW_TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+        start = int(day.timestamp())
+        if db.count_group_posts_between(rule["group_id"], start, start + 86400,
+                                        scheduled=False) >= sub["videos_per_day"]:
+            return False, "Дневной лимит тарифа для этой группы исчерпан."
 
     try:
         publish_at = int(datetime.now(MOSCOW_TZ).timestamp()) + 5
         video, post_id = _schedule_next_video(job_queue, rule, publish_at)
     except SourceError as e:
-        return False, f"Источник недоступен: {e}"
+        _record_error(rule["telegram_id"], e, stage="чтение источника",
+                      vk_group_id=rule["vk_group_id"], vk_group_name=rule["group_name"])
+        return False, "Источник пока недоступен. Нажми «🔄 Обновить» в источнике."
     if video is None:
         return False, "Нет доступных новых видео."
     if post_id is None:
@@ -452,34 +562,61 @@ def schedule_replacement(job_queue, rule_id: int) -> str | None:
 
 # ─── Джобы ────────────────────────────────────────────────────────────────────
 
-async def refresh_account_sources(context_or_app) -> int:
+def _source_platform(source) -> str:
+    """Платформа источника-аккаунта; у баз до миграции колонки нет — это TikTok."""
+    return (source["platform"] if "platform" in source.keys() else None) or "tiktok"
+
+
+# Один прогон по всем источникам за раз: ежедневный джоб и /reparse не накладываются.
+_refresh_lock = asyncio.Lock()
+
+
+def is_refreshing_sources() -> bool:
+    return _refresh_lock.locked()
+
+
+async def refresh_account_sources(context_or_app, on_result=None, full: bool = False) -> int:
     """До-парсить все источники-аккаунты (собрать свежие ссылки в их базы).
 
     Каждый прогон парсера — блокирующий (сеть/yt-dlp), поэтому уводим в executor.
     Ошибка одного аккаунта не мешает остальным и логируется в /errors владельца.
+    on_result(source, index, total, res | None, exc | None) — async-колбэк после
+    каждого источника (прогресс для /reparse).
+    full=False (ежедневный/стартовый прогон) — у наполненных баз только верх
+    (account_source.daily_limit); full=True (/reparse) — PARSE_LIMIT.
     """
     import account_source
 
-    sources = db.get_account_sources()
-    if not sources:
-        return 0
-    loop = asyncio.get_running_loop()
-    refreshed = 0
-    for s in sources:
-        db_path = s["db_path"] or account_source.source_db_path(s["id"])
-        start = s["parse_start"] if "parse_start" in s.keys() else 1
-        try:
-            res = await loop.run_in_executor(
-                None, account_source.refresh_account, s["account"], db_path,
-                account_source.PARSE_LIMIT, start,
-            )
-            refreshed += 1
-            logger.info("Источник %s (@%s): +%s новых",
-                        s["id"], res["username"], res["added"])
-        except Exception as exc:
-            logger.exception("Не удалось спарсить источник %s (%s)", s["id"], s["account"])
-            _record_error(s["telegram_id"], exc, stage="парсинг аккаунта", platform="tiktok")
-    return refreshed
+    async with _refresh_lock:
+        sources = [s for s in db.get_account_sources() if owner_active(s["telegram_id"])]
+        if not sources:
+            return 0
+        loop = asyncio.get_running_loop()
+        refreshed = 0
+        for i, s in enumerate(sources, 1):
+            db_path = s["db_path"] or account_source.source_db_path(s["id"])
+            start = s["parse_start"] if "parse_start" in s.keys() else 1
+            platform = _source_platform(s)
+            res, error = None, None
+            try:
+                res = await loop.run_in_executor(
+                    None, account_source.refresh_account, s["account"], db_path,
+                    account_source.PARSE_LIMIT if full else account_source.daily_limit(db_path),
+                    start, platform,
+                )
+                refreshed += 1
+                logger.info("Источник %s (%s @%s): +%s новых",
+                            s["id"], platform, res["username"], res["added"])
+            except Exception as exc:
+                error = exc
+                logger.exception("Не удалось спарсить источник %s (%s)", s["id"], s["account"])
+                _record_error(s["telegram_id"], exc, stage="парсинг аккаунта", platform=platform)
+            if on_result:
+                try:
+                    await on_result(s, i, len(sources), res, error)
+                except Exception:
+                    logger.exception("Колбэк прогресса перепарсинга упал")
+        return refreshed
 
 
 def _min_remaining(src_rules, cap: int) -> int:
@@ -491,10 +628,9 @@ def _min_remaining(src_rules, cap: int) -> int:
     """
     from source_reader import fetch_candidates
 
-    unavailable = db.get_unavailable_ids()
     worst = cap
     for r in src_rules:
-        exclude = db.get_published_ids(r["id"]) | db.get_scheduled_ids(r["id"]) | unavailable
+        exclude = db.get_published_ids(r["id"]) | db.get_scheduled_ids(r["id"])
         cands = fetch_candidates(
             r["db_path"], username=r["username"],
             min_duration=r["min_duration"], max_duration=r["max_duration"],
@@ -518,7 +654,7 @@ async def ensure_backlog(context_or_app) -> int:
     import account_source
     from source_reader import SourceError
 
-    account_sources = db.get_account_sources()
+    account_sources = [s for s in db.get_account_sources() if owner_active(s["telegram_id"])]
     if not account_sources:
         return 0
     rules = db.get_enabled_rules()
@@ -548,13 +684,13 @@ async def ensure_backlog(context_or_app) -> int:
             try:
                 res = await loop.run_in_executor(
                     None, account_source.deepen_account, src["account"], db_path,
-                    account_source.PARSE_STEP,
+                    account_source.PARSE_STEP, _source_platform(src),
                 )
             except Exception as exc:
                 logger.exception("Не удалось углубить источник %s (%s)",
                                  src["id"], src["account"])
                 _record_error(src["telegram_id"], exc,
-                              stage="допарсинг истории", platform="tiktok")
+                              stage="допарсинг истории", platform=_source_platform(src))
                 break
             deepened += 1
             logger.info("Источник %s (@%s): углубление +%s новых (запас был %s/%s)",
@@ -567,22 +703,24 @@ async def ensure_backlog(context_or_app) -> int:
     return deepened
 
 
+def _sweep_tmp() -> None:
+    try:
+        n = sweep_tmp()
+        if n:
+            logger.info("Удалено старых временных файлов скачивания: %s", n)
+    except Exception:
+        logger.exception("Не удалось почистить временные файлы")
+
+
 async def daily_plan_job(context) -> None:
     """Ежедневно: до-парсить аккаунты, докачать историю при нехватке, разложить план."""
+    _sweep_tmp()
     await refresh_account_sources(context)
     await ensure_backlog(context)
 
-    rules = db.get_enabled_rules()
-    loop = asyncio.get_running_loop()
-    total = 0
-    for rule in rules:
-        try:
-            n = await loop.run_in_executor(None, plan_rule, context.job_queue, rule)
-            total += n
-        except Exception:
-            logger.exception("Необработанная ошибка при планировании правила %s", rule["id"])
+    total = await _plan_all(context.job_queue)
     if total:
-        logger.info("Ежедневный план: поставлено публикаций: %s (правил: %s)", total, len(rules))
+        logger.info("Ежедневный план: поставлено публикаций: %s", total)
 
 
 async def _publish_job(context) -> None:
@@ -608,6 +746,11 @@ async def _publish_job(context) -> None:
 
     telegram_id = post["telegram_id"]
     rule_id = post["rule_id"]
+    if not owner_active(telegram_id):
+        # Ролик не отмечаем: после продления он снова попадёт в план.
+        db.delete_scheduled_post(post_id)
+        logger.info("Подписка %s закончилась — пост %s снят", telegram_id, post_id)
+        return
     url = post["url"]
     account_id = post["account_id"]
 
@@ -624,6 +767,7 @@ async def _publish_job(context) -> None:
     platform = detect_platform(url)
     file_path = None
     proc_note = ""
+    vk_token = None
     downloading = False
 
     try:
@@ -633,14 +777,19 @@ async def _publish_job(context) -> None:
         if not vk_token:
             raise VKError(None, "VK токен не задан для этого аккаунта", stage="проверка токена")
 
+        # Включена «Обработка» — она и так кодирует в H.264: не перекодируем дважды.
+        processing_on = video_processor.is_enabled(
+            db.get_setting(video_processor.SETTING_MODE, video_processor.OFF))
         downloading = True
-        file_path, title = await _download(url, vk_token)
+        file_path, title = await _download(url, vk_token, h264=not processing_on)
         downloading = False
         title = post["title"] or title
         sent_description = post["description"] or ""
         file_path, proc_note = await _process(
             file_path, telegram_id, url=url, platform=platform,
             vk_group_id=vk_group_id, vk_group_name=group_name,
+            banner_job=_banner_job(rule_id, vk_token, vk_group_id, group_name),
+            h264_pending=processing_on,
         )
         await _publish_to_vk(account_id, vk_token, vk_group_id, file_path,
                              title, sent_description)
@@ -654,7 +803,7 @@ async def _publish_job(context) -> None:
         desc_note = f"📝 {sent_description[:60]}" if sent_description else "📝 (пусто)"
         try:
             text = f"✅ Опубликовано в «{group_name}»: {url}\n{desc_note}"
-            if proc_note:
+            if proc_note and ("⚠️" not in proc_note or is_admin(telegram_id)):
                 text += f"\n{proc_note}"
             await context.bot.send_message(telegram_id, text)
         except Exception:
@@ -663,16 +812,18 @@ async def _publish_job(context) -> None:
 
     except Exception as exc:
         logger.exception("Ошибка автопубликации url=%s", url)
-        stage = exc.stage if isinstance(exc, VKError) else "публикация"
+        stage = (exc.stage if isinstance(exc, VKError)
+                 else "скачивание" if downloading else "публикация")
         _record_error(telegram_id, exc, stage=stage, platform=platform, url=url,
                       vk_group_id=vk_group_id, vk_group_name=group_name)
         reason = unavailable_reason(exc) if downloading else None
+        retry_days = RETRY_DAYS.get(reason, UNAVAILABLE_RETRY_DAYS)
         if reason:
-            db.mark_unavailable(post["tt_video_id"], reason, ttl_seconds=UNAVAILABLE_RETRY_DAYS * 86400)
+            db.mark_unavailable(post["tt_video_id"], reason, ttl_seconds=retry_days * 86400)
         db.delete_scheduled_post(post_id)
         skip_note = ""
         if reason:
-            skip_note = f"\n⏭ Ролик недоступен — отложил его на {UNAVAILABLE_RETRY_DAYS} дн."
+            skip_note = f"\n⏭ Ролик недоступен — отложил его на {retry_days} дн."
             streak = _dead_streak.get(rule_id, 0) + 1
             _dead_streak[rule_id] = streak
             if streak <= MAX_REPLACEMENTS_IN_ROW:
@@ -683,11 +834,15 @@ async def _publish_job(context) -> None:
             elif streak == MAX_REPLACEMENTS_IN_ROW + 1:
                 skip_note += "\n🛑 Замены остановил. Следующие ролики выйдут по расписанию."
         try:
-            await context.bot.send_message(
-                telegram_id,
-                f"❌ Не удалось опубликовать в «{group_name}»:\n{exc}\n\n"
-                f"🔗 {url}\nℹ️ Подробности — в /errors{skip_note}",
-            )
+            if is_admin(telegram_id):
+                text = (f"❌ Не удалось опубликовать в «{group_name}»:\n{db.sanitize(str(exc))}\n\n"
+                        f"🔗 {url}\nℹ️ Подробности — в /errors{skip_note}")
+            else:
+                text = f"⚠️ Ролик не вышел в «{group_name}»."
+                if isinstance(exc, VKError) and (exc.code == 5 or not account_id or not vk_token):
+                    # Единственное, что пользователь может починить сам.
+                    text += "\nПроверь токен VK-аккаунта: «🔑 Аккаунт» → сменить токен."
+            await context.bot.send_message(telegram_id, text)
         except Exception:
             pass
     finally:
@@ -700,39 +855,162 @@ async def _publish_job(context) -> None:
 
 # ─── Регистрация и восстановление ─────────────────────────────────────────────
 
-async def restore_and_schedule(app) -> None:
-    """post_init: восстановить очередь из БД и разложить план на сегодня.
+def drop_stale_posts(now: datetime | None = None) -> tuple[list, int]:
+    """Снять из очереди посты, просроченные больше чем на STALE_POST_HOURS.
 
-    Сначала возвращаем в job_queue уже запланированные публикации (пережившие
-    рестарт), затем догоняем план на сегодня для правил, у которых на сегодня
-    ещё ничего не стоит.
+    Вернуть (оставшиеся посты по времени, сколько снято). Снятые не публикуются и не
+    помечаются опубликованными — видео вернутся в план.
     """
-    restored = 0
-    for post in db.get_scheduled_posts():
-        _schedule_post_job(app.job_queue, post)
+    now = now or datetime.now(MOSCOW_TZ)
+    stale_before = now.timestamp() - STALE_POST_HOURS * 3600
+    kept, dropped = [], 0
+    for post in sorted(db.get_scheduled_posts(), key=lambda p: p["publish_at"]):
+        if post["publish_at"] < stale_before:
+            db.delete_scheduled_post(post["id"])
+            dropped += 1
+        else:
+            kept.append(post)
+    return kept, dropped
+
+
+def restore_queue(job_queue, posts=None, now: datetime | None = None) -> tuple[int, int]:
+    """Вернуть посты в job_queue. Вернуть (поставлено, снято просроченных).
+
+    posts=None — взять очередь из БД (сначала сняв протухшие). Будущие — в своё время,
+    недавно просроченные — по одному через RESTORE_STAGGER_SECONDS, начиная через 30 с.
+    """
+    now = now or datetime.now(MOSCOW_TZ)
+    dropped = 0
+    if posts is None:
+        posts, dropped = drop_stale_posts(now)
+    restored = overdue = 0
+    for post in posts:
+        when = None
+        if post["publish_at"] < now.timestamp():
+            when = now + timedelta(seconds=30 + overdue * RESTORE_STAGGER_SECONDS)
+            overdue += 1
+        _schedule_post_job(job_queue, post, when)
         restored += 1
-    if restored:
-        logger.info("Восстановлено запланированных публикаций: %s", restored)
+    return restored, dropped
 
-    # Свежий старт: до-парсим аккаунты, чтобы в базах были актуальные ссылки,
-    # и докачиваем историю, если запас невыложенных кандидатов уже на исходе.
-    try:
-        await refresh_account_sources(app)
-        await ensure_backlog(app)
-    except Exception:
-        logger.exception("Ошибка стартового до-парсинга аккаунтов")
 
-    # Догоняем сегодняшний план (plan_rule сам исключит уже стоящие в очереди).
+async def plan_user(job_queue, telegram_id: int, *, reset: bool = False) -> int:
+    """Разложить план одного пользователя сразу после выдачи подписки.
+
+    reset — лимиты уменьшились: будущие посты снимаются и ставятся заново. Те, чьё время
+    подошло, не трогаем: они могут публиковаться прямо сейчас, вышел бы дубль.
+    """
+    if reset:
+        db.delete_future_posts(telegram_id, int(datetime.now(MOSCOW_TZ).timestamp()) + 30)
+    loop = asyncio.get_running_loop()
+    total = 0
+    for rule in db.get_enabled_rules():
+        if rule["telegram_id"] == telegram_id:
+            try:
+                total += await loop.run_in_executor(None, plan_rule, job_queue, rule)
+            except Exception:
+                logger.exception("Ошибка при планировании правила %s", rule["id"])
+    return total
+
+
+async def subscription_reminder_job(context) -> None:
+    """Раз в день: предупредить, что подписка скоро закончится или закончилась."""
+    now = datetime.now(MOSCOW_TZ).timestamp()
+    for sub in db.get_subscriptions():
+        uid, left = sub["telegram_id"], sub["expires_at"] - now
+        if is_admin(uid):
+            continue
+        date = f"{datetime.fromtimestamp(sub['expires_at'], MOSCOW_TZ):%d.%m.%Y}"
+        if left <= 0 and sub["notified"] < 2:
+            level, text = 2, ("⛔ Подписка закончилась, публикации остановлены. Группы и правила "
+                              "сохранены — после продления всё продолжится.")
+        elif 0 < left <= subscriptions.WARN_DAYS * 86400 and sub["notified"] < 1:
+            level, text = 1, f"⏳ Подписка заканчивается {date}. Чтобы публикации не встали, продли её."
+        else:
+            continue
+        db.set_subscription_notified(uid, level)
+        user = db.get_user(uid)
+        who = f"{(user['name'] if user else None) or uid} (id {uid})"
+        what = "закончилась" if level == 2 else f"заканчивается {date}"
+        for chat, msg in [(uid, text), (OWNER_ID, f"🎫 Подписка {what}: {who}")]:
+            try:
+                await context.bot.send_message(chat, msg)
+            except Exception:
+                logger.info("Напоминание о подписке не доставлено: %s", chat)
+
+
+async def _plan_all(job_queue) -> int:
     loop = asyncio.get_running_loop()
     total = 0
     for rule in db.get_enabled_rules():
         try:
-            n = await loop.run_in_executor(None, plan_rule, app.job_queue, rule)
-            total += n
+            total += await loop.run_in_executor(None, plan_rule, job_queue, rule)
         except Exception:
             logger.exception("Необработанная ошибка при планировании правила %s", rule["id"])
+    return total
+
+
+# Через сколько секунд после старта до-парсить источники (в фоне, бот уже отвечает).
+STARTUP_REFRESH_DELAY_SECONDS = int(os.getenv("STARTUP_REFRESH_DELAY_SECONDS", "60"))
+
+
+async def restore_and_schedule(app) -> None:
+    """post_init: быстро вернуть бота в строй, тяжёлое — в фон.
+
+    PTB запускает polling и job_queue только ПОСЛЕ post_init. Раньше здесь шёл
+    до-парсинг всех аккаунтов (минуты, при PARSE_LIMIT «все» — дольше): всё это время
+    бот не отвечал в Telegram, а посты, поставленные «через 5 с», к запуску job_queue
+    протухали и выбрасывались APScheduler (misfire) — строки гнили в очереди месяцами.
+    Теперь: снять протухшие посты → разложить план по уже собранным базам → вернуть
+    пережившую рестарт очередь → до-парсинг отдельным джобом через минуту.
+    """
+    _sweep_tmp()
+    survivors, dropped = drop_stale_posts()
+    if dropped:
+        logger.info("Снято просроченных больше чем на %s ч постов: %s", STALE_POST_HOURS, dropped)
+
+    # Новые посты plan_rule ставит в job_queue сам; возвращаем только бывшие ДО раскладки,
+    # иначе второй job на тот же пост дал бы дубль публикации.
+    total = await _plan_all(app.job_queue)
     if total:
         logger.info("Стартовый план: поставлено публикаций: %s", total)
+    restored, _ = restore_queue(app.job_queue, survivors)
+    if restored:
+        logger.info("Восстановлено запланированных публикаций: %s", restored)
+
+    app.job_queue.run_once(_startup_refresh_job, when=STARTUP_REFRESH_DELAY_SECONDS,
+                           name="startup_refresh")
+
+
+async def _startup_refresh_job(context) -> None:
+    """Фоновый до-парсинг после старта: свежие ссылки, запас истории, догон плана."""
+    try:
+        await refresh_account_sources(context)
+        await ensure_backlog(context)
+    except Exception:
+        logger.exception("Ошибка стартового до-парсинга аккаунтов")
+    total = await _plan_all(context.job_queue)
+    if total:
+        logger.info("План после до-парсинга: поставлено публикаций: %s", total)
+
+
+# Сколько секунд после назначенного времени job ещё можно выполнить. По умолчанию у
+# APScheduler это 1 с: если цикл событий занят дольше (1 ядро, ffmpeg, парсинг), пост
+# молча пропускался и навсегда застревал в очереди. Час — с запасом; протухшее дольше
+# STALE_POST_HOURS снимается при старте.
+JOB_MISFIRE_GRACE_SECONDS = int(os.getenv("JOB_MISFIRE_GRACE_SECONDS", "3600"))
+
+
+def configure_job_queue(app) -> None:
+    """Задать job_queue запас на опоздание (misfire) и слияние пропущенных запусков.
+
+    configure() APScheduler перечитывает весь конфиг, поэтому передаём и то, что
+    выставил PTB (таймзона, executor), иначе они сбросились бы на умолчания.
+    """
+    jq = app.job_queue
+    jq.scheduler.configure(**jq.scheduler_configuration,
+                           job_defaults={"misfire_grace_time": JOB_MISFIRE_GRACE_SECONDS,
+                                         "coalesce": True})
 
 
 def register_jobs(app) -> None:
@@ -742,3 +1020,5 @@ def register_jobs(app) -> None:
         time=dtime(hour=DAILY_PLAN_HOUR, minute=DAILY_PLAN_MINUTE, tzinfo=MOSCOW_TZ),
         name="daily_plan",
     )
+    app.job_queue.run_daily(subscription_reminder_job, time=dtime(hour=12, tzinfo=MOSCOW_TZ),
+                            name="subscription_reminder")

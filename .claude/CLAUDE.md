@@ -1,11 +1,14 @@
-# Проект: baideromega (автопостер VK, только TikTok)
+# Проект: baideromega (автопостер VK: TikTok и YouTube)
 
-Копия проекта «omega» без YouTube: источники — только TikTok-аккаунты и готовые
-базы парсера. Лимит: не больше MAX_GROUPS_PER_USER (env, 30) VK-групп на
+Копия проекта «omega» без Instagram, `/timings` и метрики «все группы аккаунтов». Источники —
+TikTok-аккаунты и YouTube-каналы (шортсы и обычные видео; готовые .db подключать больше
+нельзя). Своё, чего нет
+в omega: белый список, лимит групп, паузы VK на аккаунт, проверка владельца кнопок.
+Лимит: не больше MAX_GROUPS_PER_USER (env, 40) VK-групп на
 пользователя — проверяется в `db.add_group` (GroupLimitError)
 и заранее на кнопке «➕ Добавить группу».
 Мультиаккаунт (как в omega): у пользователя может быть несколько VK-аккаунтов,
-число аккаунтов не ограничено. Лимит MAX_GROUPS_PER_USER (30) считается **суммарно
+число аккаунтов не ограничено. Лимит MAX_GROUPS_PER_USER (40) считается **суммарно
 по всем аккаунтам пользователя** (`db.add_group` считает группы по telegram_id), а не
 на каждый аккаунт. «Текущий» аккаунт хранится в `context.user_data["current_account_id"]`
 (`bot._get_current_account(telegram_id, user_data)`: не выбран или удалён — первый из
@@ -18,7 +21,48 @@
 Белый список `ALLOWED_IDS` (env, через запятую; в compose по умолчанию три человека):
 `bot.access_gate` — `TypeHandler(Update)` в группе -1, чужие апдейты молча отбрасываются
 (`ApplicationHandlerStop`). Админы из `ADMIN_IDS` допущены всегда; пустой `ALLOWED_IDS` —
-бот открыт всем. Фоновые джобы (планировщик) от списка не зависят.
+только админы, `*` — открыт всем (осознанно). Фоновые джобы (планировщик) от списка не зависят.
+
+## Подписки (subscriptions.py) и панель админа (webapp_server.py, webapp/)
+- Только владелец (`scheduler.is_owner`: OWNER_ID, один человек, и он же в ADMIN_IDS), другим
+  админам закрыто: панель или `/grant ID тариф дни` (общий код `grant_and_notify`). Лимиты
+  копируются в `subscriptions`; правка PLANS выданное не меняет. Дни добавляются к остатку.
+- Доступ (`_is_allowed`): админ → подписка (решает срок) → `ALLOWED_IDS`. Кто в белом списке и
+  без подписки — без срока и лимитов тарифа; выдали подписку — белый список уже не спасает.
+- Лимиты соблюдает планировщик, а не только меню: `plan_rule` считает ролики **на группу по всем
+  её правилам**, после перехода на меньший тариф работают первые max_groups групп.
+  `subscription_of` = None у админа и у тех, кто без подписки.
+- Истекла: `_publish_job` снимает пост, НЕ отмечая ролик; парсинг пропускается; данные целы.
+  Напоминания — `subscription_reminder_job` (12:00 МСК, `notified` 1/2, один раз).
+- Панель: каждый `/api` проверяет подпись initData (HMAC токеном бота, не старше 12 ч) И is_owner.
+  Не ослаблять. Токены VK в ответы не класть; имена в JS — только через textContent.
+- Порт наружу не публикуется: Caddy ходит по docker-сети (`docker-compose.web.yml`).
+- Скрипт telegram.org необязателен (из РФ бывает недоступен): initData берётся из адреса.
+
+## Безопасность (НЕ сломать, tests/test_security.py)
+- **Владелец записи** проверяется в одном месте — `bot.access_gate` → `_owns_callback_target`
+  по таблице `_OWNED_CALLBACKS` (префикс кнопки → `db.get_*`). callback_data подделываем, а сами
+  обработчики владельца не проверяют: новую кнопку с id записи сразу вносить в таблицу —
+  иначе упадёт `test_every_id_button_is_covered_by_owner_check`.
+- **Токены VK не класть в `context.user_data`**: он пишется в bot_state.pickle открытым текстом.
+  Брать `db.get_vk_token_by_account`. Старые `pending_account_token` вычищает `bot._post_init`.
+- Сообщение с токеном удаляется из чата после приёма (`_forget_secret_message`).
+- `db.sanitize` маскирует токены VK/Telegram, vless и логин:пароль прокси: журнал ошибок, все логи
+  (`_RedactingFormatter`), тексты исключений в сообщениях. Исключение показывать только через него.
+- Подключение готовых `.db` убрано по просьбе пользователя: путь к файлу сервера не принимаем.
+  `kind='db'` остался в схеме — ранее добавленные такие источники продолжают работать.
+- `downloader._TIKTOK_RE` заякорен на домен: url приходит из базы источника (SSRF).
+- `os.umask(0o077)` в main, `no-new-privileges` в compose; `videos_per_day` ≤ MAX_VIDEOS_PER_DAY (50).
+
+## Ошибки (/errors, только ADMIN_IDS)
+- **Обычный пользователь ошибок не видит** — ни журнала, ни текста исключения. Владельцу поста
+  не-админу уходит «⚠️ Ролик не вышел в «…»» без причины (плюс совет проверить токен при коде 5
+  или пустом токене — это чинит только он). Новое сообщение с `exc` — через
+  `bot._user_error_text` / `scheduler.is_admin`, а сам сбой писать в журнал `_record_error`.
+- Графики: кнопки «📈 7/30/90 дн» в /errors (все) и в карточке пользователя (`err_ch_<дни>_<id|0>`) →
+  `metrics.build_errors_chart`: ошибки по дням, частые причины, группы.
+- Журнал `error_logs` живёт ERROR_RETENTION_DAYS (5), поэтому графики считаются по `error_stats` —
+  дневные счётчики, пополняются в `db.log_error`, хранятся ERROR_STATS_DAYS (90).
 
 ## Метрика групп (metrics.py, только ADMIN_IDS; владелец — 968500846)
 - `/metrics` или кнопка «📊 Метрика»: свежий снимок подписчиков всех групп всех юзеров
@@ -44,7 +88,7 @@ Telegram-бот, который автоматически публикует в
 вк» (ручная публикация — отсюда переиспользован downloader.py и логика VK).
 
 ## Стек
-- Python 3.10+, python-telegram-bot[job-queue]==21.6, yt-dlp, requests, pytz, python-dotenv.
+- Python 3.11+ (в образе 3.12), python-telegram-bot[job-queue]==21.6, yt-dlp, requests, pytz, python-dotenv.
 - ffmpeg обязателен (перекодирование в H.264).
 
 ## Архитектура (модель данных)
@@ -65,13 +109,21 @@ Telegram-бот, который автоматически публикует в
 - Источник читается **только на чтение** (`source_reader._connect_ro`, mode=ro) —
   файл базы парсера бот не меняет.
 - Видео с неизвестной длительностью фильтр по секундам НЕ отбрасывает.
-- Токены маскируются в логах ошибок (db._sanitize): access_token=*** / vk1.a.***.
+- Токены маскируются в логах ошибок (db.sanitize): access_token=*** / vk1.a.***.
 
 ## Планировщик (scheduler.py)
-- `restore_and_schedule` (post_init): вернуть очередь из БД + догнать план на сегодня.
+- `restore_and_schedule` (из `bot._post_init`) — **только быстрое**: polling и job_queue стартуют
+  лишь ПОСЛЕ post_init. Порядок: чистка /tmp → снять посты старше STALE_POST_HOURS (3 ч, видео
+  вернутся в план) → план по собранным базам → вернуть пережившую рестарт очередь (просроченные —
+  через RESTORE_STAGGER_SECONDS) → `_startup_refresh_job` через 60 с (до-парсинг, запас истории).
+- **misfire**: по умолчанию у APScheduler 1 с — опоздавший джоб молча пропускался, а его строка
+  навсегда блокировала видео. `configure_job_queue` (в bot.main сразу после build) ставит 3600 с.
+- Квота считается по дню ОКНА (`_publish_window`): после 22:00 план уходит на завтра, и каждый
+  рестарт добавлял бы на завтра ещё норму.
+- «Слишком длинное» — тоже недоступность, на 30 дней (`downloader.RETRY_DAYS`).
 - `register_jobs`: run_daily(daily_plan_job) в DAILY_PLAN_HOUR:MINUTE МСК.
 - `_publish_job`: скачать → _publish_to_vk (семафор на аккаунт + ретраи) → mark_published
-  → удалить scheduled_post. Успех/ошибка — уведомление владельцу; ошибка ещё в /errors.
+  → удалить scheduled_post. Успех — уведомление владельцу; ошибка — в /errors (см. «Ошибки»).
 - `VK_MIN_POST_INTERVAL_SECONDS` (90 с) задаёт минимальную паузу после успешной
   публикации аккаунта. При включённом интервале семафор пропускает одну попытку
   публикации за раз. При нуле используется `VK_PUBLISH_CONCURRENCY`.
@@ -99,7 +151,7 @@ Telegram-бот, который автоматически публикует в
   публикация просто не уходит в VK, пока не пришлют /startBot.
 
 ## Переиспользованный код
-- `downloader.py` — копия из «бота для парсинга вк» (TikTok/Likee/VK + H.264,
+- `downloader.py` — копия из «бота для парсинга вк» (TikTok/Likee/YouTube/VK + H.264, один проход yt-dlp: длительность — `match_filter`,
   MAX_VIDEO_DURATION=180, ослабленный SSL для VK CDN — осознанный компромисс).
 - `vk.upload_to_vk` и резолв групп — портированы оттуда же.
 
@@ -109,12 +161,14 @@ Telegram-бот, который автоматически публикует в
   обязательно добавить в `COPY`, иначе контейнер падает с ModuleNotFoundError.
 - В контейнер попадают только переменные, перечисленные в `environment` compose-файла
   (env_file нет) — новую переменную окружения добавлять туда же.
+- **Образ не ниже Python 3.11** и с **Deno**: иначе весь YouTube отвечает «Requested format is
+  not available» (yt-dlp-ejs). numpy < 2.4 — CPU сервера без SSE4; matplotlib в bot.py ленивый.
 - yt-dlp ставится при сборке образа; обновить его — пересобрать без кэша
   (`docker compose build --no-cache`), `pip install` на хосте контейнер не видит.
 
 ## Проверка после изменений
 ```bash
-python -m py_compile bot.py db.py vk.py scheduler.py source_reader.py downloader.py account_source.py vless_config.py
+python -m py_compile bot.py db.py vk.py scheduler.py source_reader.py downloader.py account_source.py parser_youtube.py banner.py video_processor.py vless_config.py
 python -m pytest -q
 # логика без сети: DATA_DIR=$(mktemp -d), init_db, plan_rule с фейковым job_queue
 ```
@@ -140,15 +194,32 @@ python -m pytest -q
 
 ## Источники-аккаунты (парсер встроен — Фаза 3 сделана)
 - `sources.kind` = 'db' (внешний путь) | 'account' (бот парсит сам).
-- `sources.platform` — колонка осталась в схеме, всегда 'tiktok'.
+- `sources.platform` = 'tiktok' | 'youtube' (шортсы) | 'youtube_videos' (вкладка «Видео»); выбирает
+  парсер в `account_source` и прокидывается из scheduler и bot (`_source_platform`).
 - Для account: `sources.account` = ник, `db_path` = data/sources/<id>.db (ведёт бот).
 - `parser_tiktok.py` — копия парсера из проекта «парсер» (не редактировать по мелочи,
   синхронизировать с оригиналом при изменениях). `account_source.py` — обёртка:
   refresh_account(account, db_path) прогоняет yt-dlp→embed и пишет в базу источника.
 - До-парсинг: `scheduler.refresh_account_sources` вызывается в daily_plan_job (раз в
-  сутки перед раскладкой) и в restore_and_schedule (при старте). Плюс кнопка
+  сутки перед раскладкой) и в _startup_refresh_job (через 60 с после старта). Плюс кнопка
   «🔄 Обновить» в источнике (bot._refresh_source). Прогон парсера — в executor (блокирующий).
-- PARSE_LIMIT (env, 200) — сколько последних видео проверять за прогон.
+- PARSE_LIMIT (compose: 200; 0 — все) — роликов при первом парсинге, «🔄 Обновить» и `/reparse`
+  (админ, все источники в фоне). DAILY_PARSE_LIMIT (100) — ежедневная проверка наполненного
+  источника. Старое добирает `ensure_backlog`, когда у правила кончается запас.
+
+## YouTube (parser_youtube.py)
+- Список — вкладка канала через yt-dlp, длительности — из плейлиста загрузок (`fill_durations`,
+  сбой парсинг не срывает). Шортсы пишутся `shorts/<id>`, обычные — `watch?v=<id>`: по форме ссылки
+  `downloader.is_youtube_long_video` выбирает лимит (180 с или YOUTUBE_VIDEO_MAX_DURATION).
+- Прокси: YOUTUBE_PROXY, иначе DOWNLOAD_PROXY. Куки — `data/youtube_cookies.txt` или
+  YOUTUBE_COOKIES. Язык звука — YOUTUBE_AUDIO_LANG (ru).
+
+## Плашка «Подписаться» (banner.py)
+- Настройки на правило: `rules.banner` (JSON, `banner.parse_config`). Меню: карточка правила →
+  «🏷 Плашка» (`bn_*`), тексты — через rule_edit_conv (`btitle/bhint/bbtn`).
+- Название и аватарка из VK кешируются в `data/banners` без срока, обновляются кнопкой.
+- Накладывается в `video_processor.render_video` тем же проходом ffmpeg, что и «Обработка».
+- **Инвариант**: сбой плашки публикацию не срывает — ролик уходит без неё, ошибка в /errors.
 
 ## Обработка видео (video_processor.py)
 - Режим хранится в `db.settings` (kv-таблица): `video_process_mode` (off/ultrafast/

@@ -39,5 +39,5 @@ def test_limit_frees_after_delete(monkeypatch):
     assert db.count_groups(TID) == 1
 
 
-def test_default_limit_is_30():
-    assert db.MAX_GROUPS_PER_USER == 30
+def test_default_limit_is_40():
+    assert db.MAX_GROUPS_PER_USER == 40
