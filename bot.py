@@ -34,7 +34,7 @@ import account_source
 import video_processor
 import metrics
 import banner
-from vk import resolve_screen_name, fetch_group_name
+from vk import resolve_screen_name, fetch_group_name, VKError
 from source_reader import fetch_candidates, SourceError
 
 load_dotenv()
@@ -146,7 +146,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "Привет! Я сам публикую видео из TikTok и YouTube в твои VK-группы по расписанию.\n\n"
         "Как настроить:\n"
-        f"1. {BTN_ACCOUNTS} — добавь свой VK-аккаунт (токен).\n"
+        f"1. {BTN_ACCOUNTS} — добавь свой VK-аккаунт (токен). На странице должно быть не больше 50 групп.\n"
         f"2. {BTN_GROUPS} — добавь целевые группы VK.\n"
         f"3. {BTN_SOURCES} — добавь источники (TikTok-аккаунты и YouTube-каналы).\n"
         f"4. {BTN_RULES} — свяжи источник с группой и настрой расписание.\n\n"
@@ -251,18 +251,28 @@ async def show_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 VK_TOKEN_PROMPT = (
     "Пришли VK токен.\n\n"
-    "Как получить через Kate Mobile:\n"
-    "1. Открой в браузере:\n"
-    "https://oauth.vk.com/authorize?client_id=2685278&scope=1073737727&redirect_uri=https://oauth.vk.com/blank.html&display=page&response_type=token\n"
-    "2. Войди и разреши доступ.\n"
-    "3. Скопируй access_token из адресной строки."
+    "⚠️ Важно: под управлением страницы VK должно быть не больше 50 групп. Считаются все "
+    "группы, где ты админ, редактор или модератор, а не только добавленные в бота. "
+    "Если их больше, VK может сразу заблокировать страницу.\n\n"
+    "Как получить токен:\n"
+    "1. Открой https://vkhost.github.io в браузере, где ты вошёл в нужную страницу VK.\n"
+    "2. Нажми «Маруся», затем «Разрешить».\n"
+    "3. Скопируй адресную строку целиком и пришли сюда. Можно и только сам токен: "
+    "часть от access_token= до &expires_in.\n\n"
+    "Никому больше не показывай эту строку: она даёт доступ к странице."
 )
 
 
+def _extract_token(text: str) -> str:
+    """Токен из сообщения: сам по себе или внутри адресной строки (…#access_token=…&expires_in=…)."""
+    m = re.search(r"access_token=([^&\s]+)", text)
+    return m.group(1) if m else text.strip()
+
+
 def _is_valid_token(token: str) -> bool:
-    is_new = token.startswith("vk1.a.") and len(token) >= 26
-    is_old = len(token) >= 85 and not any(ch.isspace() for ch in token)
-    return is_new or is_old
+    if not re.fullmatch(r"[\w.\-]+", token, re.ASCII):
+        return False   # ссылка без токена или обычный текст
+    return (token.startswith("vk1.a.") and len(token) >= 26) or len(token) >= 85
 
 
 async def acc_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -362,6 +372,7 @@ async def acc_token(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if token in MENU_BUTTON_TEXTS:
         await update.message.reply_text("Отменено.", reply_markup=main_keyboard(update.effective_user.id))
         return ConversationHandler.END
+    token = _extract_token(token)
     if not _is_valid_token(token):
         await update.message.reply_text("❌ Это не похоже на VK токен. Пришли правильный или /cancel.")
         return ACC_TOKEN
@@ -398,6 +409,7 @@ async def acc_change_token(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if token in MENU_BUTTON_TEXTS:
         await update.message.reply_text("Отменено.", reply_markup=main_keyboard(update.effective_user.id))
         return ConversationHandler.END
+    token = _extract_token(token)
     if not _is_valid_token(token):
         await update.message.reply_text("❌ Это не похоже на VK токен. Пришли правильный или /cancel.")
         return ACC_CHANGE_TOKEN
@@ -415,7 +427,7 @@ async def acc_change_token(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 # ─── Группы ───────────────────────────────────────────────────────────────────
 
-_VK_HOST_RE = re.compile(r"(?:https?://)?(?:m\.|www\.)?(?:vk\.com|vkontakte\.ru)/", re.IGNORECASE)
+_VK_HOST_RE = re.compile(r"(?:https?://)?(?:m\.|www\.)?(?:vk\.com|vk\.ru|vkontakte\.ru)/", re.IGNORECASE)
 
 
 def _extract_screen_name(text: str) -> str:
@@ -423,7 +435,7 @@ def _extract_screen_name(text: str) -> str:
     text = text.split("?")[0].split("#")[0].strip("/")
     if "/" in text:
         text = text.rsplit("/", 1)[-1]
-    return text
+    return text.lstrip("@")
 
 
 def resolve_vk_group(vk_token: str | None, text: str) -> tuple[int | None, str | None, str | None]:
@@ -444,9 +456,17 @@ def resolve_vk_group(vk_token: str | None, text: str) -> tuple[int | None, str |
     if not vk_token:
         return None, None, (
             "Для добавления по короткой ссылке нужен токен аккаунта. "
-            "Либо пришли ссылку вида vk.com/club123."
+            "Либо пришли ссылку вида vk.ru/club123."
         )
-    obj = resolve_screen_name(vk_token, raw)
+    try:
+        obj = resolve_screen_name(vk_token, raw)
+    except VKError as exc:   # виновата не ссылка — не посылать человека её проверять
+        if exc.code == 5:
+            return None, None, ("VK не принимает токен этого аккаунта. Получи новый и обнови его "
+                                f"в разделе «{BTN_ACCOUNTS}», потом пришли ссылку ещё раз.")
+        if exc.network:
+            return None, None, "VK не ответил. Пришли ссылку ещё раз через минуту."
+        return None, None, f"VK отказал в поиске сообщества: {exc}"
     if not obj:
         return None, None, "Не удалось найти сообщество по этой ссылке. Проверь её."
     if obj.get("type") not in ("group", "page"):
@@ -563,7 +583,7 @@ async def groups_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         context.user_data["pending_account_id"] = cur["id"]
         await query.edit_message_text(
             "Пришли ссылку на сообщество VK:\n"
-            "• vk.com/club123456\n• vk.com/public123456\n• vk.com/my_group"
+            "• https://vk.ru/my_group\n• vk.com/my_group\n• vk.com/club123456"
         )
         return G_ADD_ID
 

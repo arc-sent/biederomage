@@ -83,7 +83,10 @@ class VKError(RuntimeError):
 # ─── Резолв группы по ссылке/имени ────────────────────────────────────────────
 
 def resolve_screen_name(vk_token: str, screen_name: str) -> dict | None:
-    """utils.resolveScreenName: короткое имя -> {type, object_id}. None при сбое."""
+    """utils.resolveScreenName: короткое имя -> {type, object_id}. None — имя не занято.
+
+    Сбой сети или отказ VK (например, токен отозван) — VKError.
+    """
     try:
         resp = requests.get(
             "https://api.vk.com/method/utils.resolveScreenName",
@@ -92,10 +95,11 @@ def resolve_screen_name(vk_token: str, screen_name: str) -> dict | None:
         ).json()
     except Exception:
         logger.exception("Ошибка resolveScreenName")
-        return None
+        raise VKError(None, "VK не ответил", network=True) from None
     if "error" in resp:
-        logger.info("resolveScreenName error: %s", resp["error"])
-        return None
+        err = resp["error"]
+        logger.info("resolveScreenName error %s: %s", err.get("error_code"), err.get("error_msg"))
+        raise VKError(err.get("error_code"), f"{err.get('error_msg')} (код {err.get('error_code')})")
     return resp.get("response") or None
 
 
