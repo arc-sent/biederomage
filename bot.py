@@ -8,9 +8,11 @@ TikTok и YouTube в VK-группы по правилам «источник �
 import os
 import re
 import asyncio
+import sqlite3
 import time
 import logging
 from io import BytesIO
+from urllib.parse import urlencode
 from datetime import datetime, timedelta, time as dtime
 
 import pytz
@@ -19,6 +21,7 @@ import pytz
 # сломаются только графики, а не запуск бота и публикация.
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
 from telegram import MenuButtonWebApp, WebAppInfo
+from telegram.error import BadRequest
 from telegram.ext import (
     Application, ApplicationHandlerStop, CommandHandler, MessageHandler,
     CallbackQueryHandler, ConversationHandler, TypeHandler, filters,
@@ -29,13 +32,14 @@ from dotenv import load_dotenv
 import db
 import scheduler
 import subscriptions
+import referrals
 import webapp_server
 import account_source
 import video_processor
 import metrics
 import banner
 from vk import resolve_screen_name, fetch_group_name, VKError
-from source_reader import fetch_candidates, SourceError
+from source_reader import SourceError
 
 load_dotenv()
 
@@ -55,7 +59,6 @@ ALLOWED_IDS = set() if ALLOW_EVERYONE else {int(x) for x in _ALLOWED_RAW.split("
 WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip().rstrip("/")
 WEBAPP_HOST = os.getenv("WEBAPP_HOST", "127.0.0.1")
 WEBAPP_PORT = int(os.getenv("WEBAPP_PORT", "8080"))
-MAX_VIDEOS_PER_DAY = 50   # на правило: опечатка в 9 цифр вешала раскладку плана
 ERROR_RETENTION_DAYS = int(os.getenv("ERROR_RETENTION_DAYS", "5"))
 ERROR_CLEANUP_INTERVAL_DAYS = int(os.getenv("ERROR_CLEANUP_INTERVAL_DAYS", "5"))
 ERRORS_PAGE_SIZE = 8
@@ -91,6 +94,8 @@ G_ADD_ID, G_ADD_CONFIRM, G_ADD_NAME, G_RENAME = range(20, 24)
 SRC_NAME, SRC_TYPE, SRC_ACCOUNT, SRC_START = range(30, 34)
 RULE_EDIT_VALUE = 40
 RULE_DESC_PICK = 41
+BULK_VALUE = 42
+MIX_NAME = 43
 T_TITLE, T_BODY = range(50, 52)
 
 # ─── Постоянное меню ──────────────────────────────────────────────────────────
@@ -101,17 +106,19 @@ BTN_RULES = "📋 Правила"
 BTN_STATUS = "📊 Статус"
 BTN_STATS = "📈 Статистика"
 BTN_TEMPLATES = "📝 Описания"
+BTN_NOTIFY = "🔔 Уведомления"
 BTN_PROCESS = "⚙️ Обработка"
 BTN_METRICS = "📊 Метрика"
 BTN_USERS = "🎫 Пользователи"
+BTN_REF = "🤝 Пригласить друга"
 MENU_BUTTON_TEXTS = [BTN_ACCOUNTS, BTN_GROUPS, BTN_SOURCES, BTN_RULES, BTN_STATUS,
-                     BTN_STATS, BTN_TEMPLATES, BTN_PROCESS, BTN_METRICS, BTN_USERS]
+                     BTN_STATS, BTN_TEMPLATES, BTN_NOTIFY, BTN_PROCESS, BTN_METRICS, BTN_USERS, BTN_REF]
 
 
 def main_keyboard(telegram_id: int | None = None) -> ReplyKeyboardMarkup:
     """Постоянное меню. «Обработка» и «Метрика» — только владельцу (ADMIN_IDS)."""
     rows = [[BTN_ACCOUNTS, BTN_GROUPS], [BTN_SOURCES, BTN_RULES],
-            [BTN_STATUS, BTN_STATS], [BTN_TEMPLATES]]
+            [BTN_STATUS, BTN_STATS], [BTN_TEMPLATES, BTN_NOTIFY], [BTN_REF]]
     if telegram_id is not None and _is_admin(telegram_id):
         rows.append([BTN_PROCESS, BTN_METRICS])
     if telegram_id is not None and scheduler.is_owner(telegram_id):
@@ -143,6 +150,7 @@ def _get_current_account(telegram_id: int, user_data: dict):
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     db.ensure_user(update.effective_user.id)
+    _bind_referrer(update)
     await update.message.reply_text(
         "Привет! Я сам публикую видео из TikTok и YouTube в твои VK-группы по расписанию.\n\n"
         "Как настроить:\n"
@@ -180,12 +188,16 @@ async def main_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             "Твои заготовки описаний:",
             reply_markup=build_templates_manage_keyboard(telegram_id),
         )
+    elif text == BTN_NOTIFY:
+        await cmd_notify(update, context)
     elif text == BTN_PROCESS:
         await cmd_process(update, context)
     elif text == BTN_METRICS:
         await cmd_metrics(update, context)
     elif text == BTN_USERS:
         await cmd_users(update, context)
+    elif text == BTN_REF:
+        await cmd_ref(update, context)
 
 
 # ─── Аккаунт VK (токен) ──────────────────────────────────────────────────────
@@ -239,6 +251,56 @@ def accounts_kb(telegram_id: int, current_account_id: int | None = None,
     rows += _nav_row("acc_page", page, pages)
     rows.append([InlineKeyboardButton("➕ Добавить аккаунт", callback_data="acc_add")])
     return InlineKeyboardMarkup(rows)
+
+
+def _account_price(sub) -> str:
+    plan = subscriptions.PLANS.get(sub["plan"])
+    return f"{plan.price} ₽ в месяц, " if plan and plan.price else ""
+
+
+def _account_offer(telegram_id: int) -> tuple[str, InlineKeyboardMarkup] | None:
+    """Оплаченные VK-аккаунты заняты: что ответить на «добавить аккаунт». None — место есть."""
+    limit = scheduler.account_limit(telegram_id)
+    if limit is None or len(db.get_accounts(telegram_id)) < limit:
+        return None
+    sub = db.get_subscription(telegram_id)
+    if sub:
+        text = (f"🔒 Оплачено VK-аккаунтов: {limit}, все заняты.\n\n"
+                f"Ещё один аккаунт — это ещё один тариф «{subscriptions.plan_title(sub['plan'])}»: "
+                f"{_account_price(sub)}до {db.group_limit(telegram_id)} групп на новом аккаунте, до "
+                f"{scheduler.day_limit(telegram_id)} роликов в день на группу. "
+                "Срок — общий с твоей подпиской.")
+    else:
+        text = "🔒 Второй VK-аккаунт доступен только с подпиской."
+    return text, InlineKeyboardMarkup([
+        [InlineKeyboardButton("💳 Попросить ещё один аккаунт", callback_data="acc_ask")],
+        [InlineKeyboardButton("⬅️ К аккаунтам", callback_data="acc_page_0")]])
+
+
+_account_asked: dict[int, float] = {}   # когда последний раз передавали просьбу владельцу
+
+
+async def _ask_account(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query, user = update.callback_query, update.effective_user
+    if time.monotonic() - _account_asked.get(user.id, -1e9) < 3600:
+        await query.answer("Просьба уже отправлена. Дождись ответа.", show_alert=True)
+        return
+    sub = db.get_subscription(user.id)
+    text = f"💳 {user.full_name} (id {user.id}) просит ещё один VK-аккаунт."
+    if sub:
+        until = f"{datetime.fromtimestamp(sub['expires_at'], tz=MOSCOW_TZ):%d.%m.%Y}"
+        text += (f"\nСейчас: «{subscriptions.plan_title(sub['plan'])}», аккаунтов {sub['accounts']}, до {until}."
+                 f"\n\nПосле оплаты: /grant {user.id} {sub['plan']} 0 {sub['accounts'] + 1}")
+    else:
+        text += "\nПодписки нет. Выдать: /grant ID тариф дни аккаунтов"
+    try:
+        await context.bot.send_message(scheduler.OWNER_ID, text, reply_markup=_users_button("Открыть панель", user.id))
+    except Exception:
+        logger.exception("Просьба об аккаунте не доставлена владельцу")
+        await query.answer("Не получилось отправить. Попробуй позже.", show_alert=True)
+        return
+    _account_asked[user.id] = time.monotonic()
+    await query.answer("✅ Передал. Тебе напишут.", show_alert=True)
 
 
 async def show_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -305,8 +367,16 @@ async def acc_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         await query.edit_message_text(ACCOUNT_TITLE, reply_markup=accounts_kb(telegram_id, aid))
         return ConversationHandler.END
 
+    if data == "acc_ask":
+        await _ask_account(update, context)
+        return ConversationHandler.END
+
     if data == "acc_add":
         await query.answer()
+        offer = _account_offer(telegram_id)
+        if offer:
+            await query.edit_message_text(offer[0], reply_markup=offer[1])
+            return ConversationHandler.END
         await query.edit_message_text("Введи название аккаунта (например «Основной» или «Клиент Иванов»):")
         return ACC_NAME
 
@@ -378,8 +448,12 @@ async def acc_token(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         return ACC_TOKEN
     telegram_id = update.effective_user.id
     name = context.user_data.pop("acc_new_name", "Аккаунт")
-    db.add_account(telegram_id, name, token)
     note = await _forget_secret_message(update)
+    offer = _account_offer(telegram_id)   # место могли занять, пока шёл диалог
+    if offer:
+        await update.effective_chat.send_message(offer[0] + note, reply_markup=offer[1])
+        return ConversationHandler.END
+    db.add_account(telegram_id, name, token)
     cur = _get_current_account(telegram_id, context.user_data)
     await update.effective_chat.send_message(
         f"✅ Аккаунт «{name}» добавлен.{note}\n\n" + ACCOUNT_TITLE,
@@ -544,7 +618,7 @@ def build_desc_picker_kb(telegram_id: int) -> InlineKeyboardMarkup:
 
 
 def _group_limit_text(telegram_id: int) -> str:
-    return (f"❌ Достигнут лимит: не больше {db.group_limit(telegram_id)} групп. "
+    return (f"❌ Достигнут лимит: не больше {db.group_limit(telegram_id)} групп на один VK-аккаунт. "
             "Удали ненужную группу, чтобы добавить новую.")
 
 
@@ -574,7 +648,7 @@ async def groups_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
                 f"Сначала добавь хотя бы один VK-аккаунт ({BTN_ACCOUNTS})."
             )
             return ConversationHandler.END
-        if db.count_groups(telegram_id) >= db.group_limit(telegram_id):
+        if db.count_groups_for_account(cur["id"]) >= db.group_limit(telegram_id):
             await query.edit_message_text(
                 _group_limit_text(telegram_id) + "\n\nТвои группы VK:",
                 reply_markup=groups_kb(telegram_id, cur["id"]),
@@ -939,17 +1013,38 @@ async def sources_account(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 # ─── Правила ──────────────────────────────────────────────────────────────────
 
+def _is_mix(r) -> bool:
+    return r["source_kind"] == "mix"
+
+
+def _grouped(rules) -> list[list]:
+    """Обычное правило — само по себе, все группы одного микса — вместе."""
+    result: dict = {}
+    for r in rules:
+        result.setdefault(("mix", r["source_id"]) if _is_mix(r) else r["id"], []).append(r)
+    return list(result.values())
+
+
+def _rules_target(rules: list) -> str:
+    return f"{len(rules)} гр." if _is_mix(rules[0]) else rules[0]["group_name"]
+
+
 def rules_kb(telegram_id: int, account_id: int | None = None,
              page: int = 0) -> InlineKeyboardMarkup:
-    chunk, page, pages = _paginate(
-        list(db.get_rules(telegram_id, account_id=account_id)), page, RULES_PAGE_SIZE)
-    rows = []
-    for r in chunk:
-        mark = "🟢" if r["enabled"] else "⚪"
-        rows.append([InlineKeyboardButton(
-            f"{mark} {r['source_name']} → {r['group_name']}", callback_data=f"rule_open_{r['id']}"
-        )])
+    rules = list(db.get_rules(telegram_id, account_id=account_id))
+    items = []
+    for m in db.get_mixes(telegram_id, for_account_id=account_id):
+        own = [r for r in rules if r["source_id"] == m["id"]]
+        mark = "🟢" if any(r["enabled"] for r in own) else "⚪"
+        items.append((f"{mark} {m['name']} · {len(db.get_mix_sources(m['id']))} ист. → {len(own)} гр.",
+                      f"mix_open_{m['id']}"))
+    items += [(f"{'🟢' if r['enabled'] else '⚪'} {r['source_name']} → {r['group_name']}",
+               f"rule_open_{r['id']}") for r in rules if not _is_mix(r)]
+    chunk, page, pages = _paginate(items, page, RULES_PAGE_SIZE)
+    rows = [[InlineKeyboardButton(text, callback_data=data)] for text, data in chunk]
     rows += _nav_row("rule_page", page, pages)
+    if len(rules) > 1:
+        rows.append([InlineKeyboardButton("⚙️ Настроить несколько сразу", callback_data="blk_open")])
     rows.append([InlineKeyboardButton("➕ Добавить правило", callback_data="rule_add")])
     return InlineKeyboardMarkup(rows)
 
@@ -969,6 +1064,13 @@ def rule_detail_text(r) -> str:
         dur = f"{lo}..{hi} сек"
     order = "старые→новые" if r["order_dir"] == "old" else "новые→старые"
     repost = "🔁 вкл" if r["allow_repost"] else "выкл"
+    if _is_mix(r) and r["allow_repost"]:
+        repost = f"в другой группе через {scheduler.MIX_REPEAT_DAYS} дн."
+    limit = scheduler.day_limit(r["telegram_id"])
+    wanted = sum(x["videos_per_day"] for x in db.get_rules(r["telegram_id"])
+                 if x["group_id"] == r["group_id"] and x["enabled"])
+    note = (f"\n\n⚠️ На эту группу правила просят {wanted} видео в день, а выйдет не больше {limit}."
+            if wanted > limit else "")
     return (
         f"📋 Правило #{r['id']}\n"
         f"🎬 Источник: {r['source_name']}\n"
@@ -981,12 +1083,15 @@ def rule_detail_text(r) -> str:
         f"🔄 Перезаливка: {repost}\n"
         f"📝 Описание: {(r['description'] or '—')[:100]}\n"
         f"🏷 Плашка: {banner.describe(banner.parse_config(r['banner']))}\n"
-        f"✅ Опубликовано: {db.count_published(r['id'])}"
+        f"✅ Опубликовано: {db.count_published(r['id'])}{note}"
     )
 
 
 def rule_detail_kb(r) -> InlineKeyboardMarkup:
     rid = r["id"]
+    delete = ("🗑 Убрать группу из микса" if _is_mix(r) else "🗑 Удалить правило")
+    back = ([InlineKeyboardButton("⬅️ К миксу", callback_data=f"mix_open_{r['source_id']}")] if _is_mix(r)
+            else [InlineKeyboardButton("⬅️ К списку", callback_data="rule_list")])
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("⛔ Выключить" if r["enabled"] else "✅ Включить",
                               callback_data=f"rule_toggle_{rid}")],
@@ -1001,8 +1106,8 @@ def rule_detail_kb(r) -> InlineKeyboardMarkup:
             callback_data=f"rule_repost_{rid}",
         )],
         [InlineKeyboardButton("▶️ Тест: опубликовать 1 сейчас", callback_data=f"rule_now_{rid}")],
-        [InlineKeyboardButton("🗑 Удалить правило", callback_data=f"rule_del_{rid}")],
-        [InlineKeyboardButton("⬅️ К списку", callback_data="rule_list")],
+        [InlineKeyboardButton(delete, callback_data=f"rule_del_{rid}")],
+        back,
     ])
 
 
@@ -1197,6 +1302,19 @@ async def rules_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     if data == "rule_add":
         await query.answer()
+        await query.edit_message_text(
+            "Какое правило создать?\n\n"
+            "🎯 Обычное — один источник публикуется в одну группу.\n\n"
+            "🎲 Микс — несколько источников на несколько групп. Бот сам каждый день случайно "
+            "раздаёт ролики, один ролик не выходит дважды.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🎯 Обычное", callback_data="rule_one")],
+                [InlineKeyboardButton("🎲 Микс", callback_data="mix_new")],
+                [InlineKeyboardButton("⬅️ К списку", callback_data="rule_list")]]))
+        return
+
+    if data == "rule_one":
+        await query.answer()
         groups = db.get_groups(telegram_id, account_id=cur_acc_id)
         sources = db.get_sources(telegram_id, for_account_id=cur_acc_id)
         if not sources or not groups:
@@ -1381,6 +1499,19 @@ async def rule_desc_pick(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     return RULE_DESC_PICK
 
 
+def _parse_rule_value(field: str, text: str, telegram_id: int) -> tuple[dict, str | None]:
+    """Разобрать присланное значение: (поля правила, None) или ({}, текст ошибки)."""
+    if field == "nday":
+        cap = scheduler.day_limit(telegram_id)
+        if not (text.isdecimal() and len(text) <= 9 and 1 <= int(text) <= cap):
+            return {}, f"Нужно целое число от 1 до {cap}."
+        return {"videos_per_day": int(text)}, None
+    if field == "dur":
+        lo, hi, err = _parse_duration_input(text)
+        return ({}, err) if err else ({"min_duration": lo, "max_duration": hi}, None)
+    return {"description": None if text == "-" else text}, None
+
+
 async def rule_edit_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     rid = context.user_data.get("edit_rule_id")
     field = context.user_data.get("edit_rule_field")
@@ -1390,13 +1521,10 @@ async def rule_edit_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return ConversationHandler.END
 
     error = None
-    if field == "nday":
-        sub = scheduler.subscription_of(update.effective_user.id)
-        cap = min(sub["videos_per_day"], MAX_VIDEOS_PER_DAY) if sub else MAX_VIDEOS_PER_DAY
-        if not (text.isdecimal() and len(text) <= 9 and 1 <= int(text) <= cap):
-            error = f"Нужно целое число от 1 до {cap}."
-        else:
-            db.update_rule(rid, videos_per_day=int(text))
+    if field in ("nday", "dur"):
+        fields, error = _parse_rule_value(field, text, update.effective_user.id)
+        if not error:
+            db.update_rule(rid, **fields)
     elif field == "slots":
         hours = scheduler.parse_slots(text)
         if not hours:
@@ -1411,12 +1539,6 @@ async def rule_edit_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await update.message.reply_text(
                 f"📝 Описание обновлено и применено к {synced} уже запланированным постам."
             )
-    elif field == "dur":
-        lo, hi, err = _parse_duration_input(text)
-        if err:
-            error = err
-        else:
-            db.update_rule(rid, min_duration=lo, max_duration=hi)
     elif field in _BANNER_FIELDS:
         key = _BANNER_FIELDS[field]
         if text != "-" and len(text) > banner.MAX_TEXT:
@@ -1464,6 +1586,539 @@ def _parse_duration_input(text: str) -> tuple[int | None, int | None, str | None
     if lo is not None and hi is not None and lo > hi:
         return None, None, "Минимум больше максимума."
     return lo, hi, None
+
+
+# ─── Уведомления ──────────────────────────────────────────────────────────────
+
+def notify_view(telegram_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    posts, report = db.get_notify(telegram_id)
+    when = f"{scheduler.REPORT_HOUR}:{scheduler.REPORT_MINUTE:02d}"
+    text = (
+        "🔔 Уведомления\n\n"
+        f"О каждом ролике: {'включены' if posts else 'выключены'}\n"
+        f"Отчёт за день в {when} МСК: {'включён' if report else 'выключен'}\n\n"
+        "В отчёте — сколько роликов вышло, сколько нет и в каких группах."
+    )
+    return text, InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔕 Выключить о каждом ролике" if posts else "🔔 Включить о каждом ролике",
+                              callback_data="ntf_posts")],
+        [InlineKeyboardButton("🔕 Выключить отчёт за день" if report else "🔔 Включить отчёт за день",
+                              callback_data="ntf_report")],
+        [InlineKeyboardButton("📊 Показать отчёт сейчас", callback_data="ntf_now")],
+    ])
+
+
+async def cmd_notify(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    db.ensure_user(update.effective_user.id)
+    text, kb = notify_view(update.effective_user.id)
+    await update.message.reply_text(text, reply_markup=kb)
+
+
+async def notify_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    telegram_id = update.effective_user.id
+    posts, report = db.get_notify(telegram_id)
+    if query.data == "ntf_off":   # кнопка под самим уведомлением: его текст не трогаем
+        db.set_notify(telegram_id, posts=False)
+        await query.answer(f"Выключено. Вернуть — «{BTN_NOTIFY}» или /notify.", show_alert=True)
+        return
+    if query.data == "ntf_now":
+        await query.answer()
+        await query.message.reply_text(scheduler.build_daily_report(telegram_id))
+        return
+    if query.data == "ntf_posts":
+        db.set_notify(telegram_id, posts=not posts)
+    else:
+        db.set_notify(telegram_id, report=not report)
+    await query.answer("Сохранено")
+    text, kb = notify_view(telegram_id)
+    await query.edit_message_text(text, reply_markup=kb)
+
+
+# ─── Массовая настройка правил ────────────────────────────────────────────────
+# Выбор и подготовленное изменение лежат в user_data. Меняет правила только кнопка
+# «Применить» (blk_ok_<номер>): номер связывает её с показанным на экране изменением,
+# старая кнопка из переписки не применит чужое. id правил берём лишь из своих.
+
+_BULK_PRESETS = {
+    "blk_do_on": ({"enabled": 1}, "включить"),
+    "blk_do_off": ({"enabled": 0}, "выключить"),
+    "blk_do_old": ({"order_dir": "old"}, "порядок: старые→новые"),
+    "blk_do_new": ({"order_dir": "new"}, "порядок: новые→старые"),
+    "blk_do_rep1": ({"allow_repost": 1}, "перезаливка: вкл"),
+    "blk_do_rep0": ({"allow_repost": 0}, "перезаливка: выкл"),
+}
+_BULK_COPY_FIELDS = ("videos_per_day", "slots", "description", "min_duration",
+                     "max_duration", "order_dir", "allow_repost")
+
+
+async def _edit_quiet(query, text: str, kb: InlineKeyboardMarkup) -> None:
+    """Правка сообщения; «ничего не изменилось» (второе нажатие) — не ошибка."""
+    try:
+        await query.edit_message_text(text, reply_markup=kb)
+    except BadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            raise
+
+
+def _bulk_rules(telegram_id: int, user_data: dict) -> tuple[list, list]:
+    """(все правила текущего аккаунта, отмеченные из них)."""
+    cur = _get_current_account(telegram_id, user_data)
+    rules = list(db.get_rules(telegram_id, account_id=cur["id"] if cur else None))
+    picked = set(user_data.get("bulk_rules") or [])
+    return rules, [r for r in rules if r["id"] in picked]
+
+
+def bulk_pick_kb(rules: list, picked: set, page: int = 0) -> InlineKeyboardMarkup:
+    chunk, page, pages = _paginate(rules, page, RULES_PAGE_SIZE)
+    rows = [[InlineKeyboardButton(
+        f"{'✅' if r['id'] in picked else '⬜'} {r['group_name']} ← {r['source_name']} · {r['videos_per_day']}/день",
+        callback_data=f"blk_t_{r['id']}")] for r in chunk]
+    rows += _nav_row("blk_pg", page, pages)
+    rows.append([InlineKeyboardButton("✅ Выбрать все", callback_data="blk_all"),
+                 InlineKeyboardButton("⬜ Снять все", callback_data="blk_none")])
+    rows.append([InlineKeyboardButton(f"➡️ Настроить выбранные: {len(picked)}", callback_data="blk_menu")])
+    rows.append([InlineKeyboardButton("⬅️ К списку", callback_data="rule_list")])
+    return InlineKeyboardMarkup(rows)
+
+
+def bulk_menu_kb() -> InlineKeyboardMarkup:
+    def b(text, data):
+        return InlineKeyboardButton(text, callback_data=data)
+    return InlineKeyboardMarkup([
+        [b("📋 Скопировать настройки с правила", "blk_copy")],
+        [b("🔢 Видео/день", "blk_set_nday"), b("⏱ Длительность", "blk_set_dur")],
+        [b("📝 Описание", "blk_set_desc")],
+        [b("↕️ Старые→новые", "blk_do_old"), b("↕️ Новые→старые", "blk_do_new")],
+        [b("🔄 Перезаливка вкл", "blk_do_rep1"), b("🔄 Перезаливка выкл", "blk_do_rep0")],
+        [b("✅ Включить", "blk_do_on"), b("⛔ Выключить", "blk_do_off")],
+        [b("⬅️ К выбору правил", "blk_open")],
+    ])
+
+
+def _bulk_menu_text(picked: list) -> str:
+    return f"⚙️ Выбрано правил: {len(picked)}\n\nЧто поменять у всех сразу?"
+
+
+def _bulk_confirm(user_data: dict, picked: list, what: str, *, fields: dict | None = None,
+                  copy_from: int | None = None) -> tuple[str, InlineKeyboardMarkup]:
+    """Запомнить изменение и показать, что и у каких правил поменяется."""
+    number = user_data["bulk_number"] = user_data.get("bulk_number", 0) + 1
+    user_data["bulk_pending"] = {"number": number, "ids": [r["id"] for r in picked],
+                                 "fields": fields, "copy_from": copy_from, "what": what}
+    names = "\n".join(f"• {r['group_name']} ← {r['source_name']}" for r in picked[:15])
+    if len(picked) > 15:
+        names += f"\n…и ещё {len(picked) - 15}"
+    return (f"Проверь изменение\n\n{what}\n\nПравил: {len(picked)}\n{names}",
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ Применить", callback_data=f"blk_ok_{number}")],
+                [InlineKeyboardButton("⬅️ Отмена", callback_data="blk_menu")]]))
+
+
+def _bulk_source_kb(rules: list, page: int = 0) -> InlineKeyboardMarkup:
+    chunk, page, pages = _paginate(rules, page, RULES_PAGE_SIZE)
+    rows = [[InlineKeyboardButton(f"{r['group_name']} ← {r['source_name']} · {r['videos_per_day']}/день",
+                                  callback_data=f"blk_from_{r['id']}")] for r in chunk]
+    rows += _nav_row("blk_fpg", page, pages)
+    rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="blk_menu")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _bulk_apply(telegram_id: int, pending: dict) -> list[int]:
+    """Записать изменение в правила. Вернуть id изменённых."""
+    fields, donor = pending["fields"], None
+    if pending["copy_from"]:
+        donor = db.get_rule(pending["copy_from"])
+        if not donor or donor["telegram_id"] != telegram_id:
+            return []
+        fields = {key: donor[key] for key in _BULK_COPY_FIELDS}
+    done = []
+    for rid in pending["ids"]:
+        rule = db.get_rule(rid)
+        if not rule or rule["telegram_id"] != telegram_id or (donor and rid == donor["id"]):
+            continue
+        values = dict(fields)
+        if donor:
+            # Название на плашке у каждой группы своё — копируем только вид.
+            cfg = banner.parse_config(donor["banner"])
+            cfg["title"] = banner.parse_config(rule["banner"])["title"]
+            values["banner"] = banner.dump_config(cfg)
+        db.update_rule(rid, **values)
+        if "description" in values:
+            db.update_scheduled_posts_description(rid, values["description"])
+        done.append(rid)
+    return done
+
+
+async def _bulk_plan(job_queue, rule_ids: list[int]) -> int:
+    loop = asyncio.get_running_loop()
+    total = 0
+    for rid in rule_ids:
+        rule = db.get_rule(rid)
+        if rule and rule["enabled"]:
+            try:
+                total += await loop.run_in_executor(None, scheduler.plan_rule, job_queue, rule)
+            except Exception:
+                logger.exception("Ошибка при планировании правила %s", rid)
+    return total
+
+
+async def bulk_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query, data = update.callback_query, update.callback_query.data
+    telegram_id, user_data = update.effective_user.id, context.user_data
+    rules, picked = _bulk_rules(telegram_id, user_data)
+    ids = {r["id"] for r in picked}
+
+    async def show(text, kb):
+        await _edit_quiet(query, text, kb)
+
+    if data == "blk_open" or data in ("blk_all", "blk_none") or data.startswith(("blk_t_", "blk_pg_")):
+        if data == "blk_all":
+            ids = {r["id"] for r in rules}
+        elif data == "blk_none":
+            ids = set()
+        elif data.startswith("blk_t_"):
+            ids ^= {int(data.rsplit("_", 1)[1])}
+        elif data.startswith("blk_pg_"):
+            user_data["bulk_page"] = int(data.rsplit("_", 1)[1])
+        user_data["bulk_rules"] = sorted(ids)
+        await query.answer()
+        await show("Отметь правила, которые хочешь настроить вместе:",
+                   bulk_pick_kb(rules, ids, user_data.get("bulk_page", 0)))
+        return
+
+    if data.startswith("blk_ok_"):
+        pending = user_data.get("bulk_pending")
+        if not pending or pending["number"] != int(data.rsplit("_", 1)[1]):
+            await query.answer("Это изменение уже применено или устарело", show_alert=True)
+            return
+        user_data.pop("bulk_pending")   # до первого await: второе нажатие ничего не сделает
+        done = _bulk_apply(telegram_id, pending)
+        await query.answer("Готово")
+        text = f"✅ Изменено правил: {len(done)}\n{pending['what']}"
+        fields = pending["fields"] or {}
+        if pending["copy_from"] or "videos_per_day" in fields:
+            text += "\n\nНовое число видео в день заработает со следующего плана (ночью)."
+        if fields.get("enabled") == 0:
+            text += "\n\nРолики, которые уже стоят в плане, ещё выйдут."
+        await show(text, bulk_menu_kb())
+        if fields.get("enabled") == 1:
+            planned = await _bulk_plan(context.job_queue, done)
+            if planned:
+                await query.message.reply_text(f"🗓 Запланировано: {planned} видео.")
+        return
+
+    if not picked:
+        await query.answer("Сначала отметь хотя бы одно правило", show_alert=True)
+        return
+    await query.answer()
+
+    if data == "blk_menu":
+        user_data.pop("bulk_pending", None)
+        await show(_bulk_menu_text(picked), bulk_menu_kb())
+    elif data in _BULK_PRESETS:
+        fields, what = _BULK_PRESETS[data]
+        await show(*_bulk_confirm(user_data, picked, what[0].upper() + what[1:], fields=fields))
+    elif data == "blk_copy" or data.startswith("blk_fpg_"):
+        page = int(data.rsplit("_", 1)[1]) if data != "blk_copy" else 0
+        await show("С какого правила скопировать настройки?", _bulk_source_kb(rules, page))
+    elif data.startswith("blk_from_"):
+        donor = db.get_rule(int(data.rsplit("_", 1)[1]))
+        targets = [r for r in picked if donor and r["id"] != donor["id"]]
+        if not targets:
+            await show("Отмечено только само это правило — копировать некуда.", bulk_menu_kb())
+            return
+        what = (f"Скопировать настройки с «{donor['group_name']} ← {donor['source_name']}»: "
+                f"{donor['videos_per_day']} видео в день, длительность, порядок, перезаливка, "
+                "описание и вид плашки")
+        await show(*_bulk_confirm(user_data, targets, what, copy_from=donor["id"]))
+
+
+async def bulk_set_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    _, picked = _bulk_rules(update.effective_user.id, context.user_data)
+    if not picked:
+        await query.answer("Сначала отметь хотя бы одно правило", show_alert=True)
+        return ConversationHandler.END
+    await query.answer()
+    field = context.user_data["bulk_field"] = query.data.rsplit("_", 1)[1]
+    rows = []
+    if field == "desc":
+        # Кнопок в сообщении не больше 100; остальные заготовки можно вставить текстом.
+        rows = [[InlineKeyboardButton(f"📝 {t['title']}", callback_data=f"blk_tpl_{t['id']}")]
+                for t in list(db.get_templates(update.effective_user.id))[:50]]
+    rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="blk_menu")])
+    prompt = _RULE_FIELD_PROMPTS[field] + ("\n\nИли выбери заготовку:" if len(rows) > 1 else "")
+    await query.edit_message_text(f"Для выбранных правил ({len(picked)}).\n\n{prompt}",
+                                  reply_markup=InlineKeyboardMarkup(rows))
+    return BULK_VALUE
+
+
+async def bulk_value(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Значение текстом или заготовкой. Правила не меняет — показывает подтверждение."""
+    telegram_id, query = update.effective_user.id, update.callback_query
+    field = context.user_data.get("bulk_field")
+    _, picked = _bulk_rules(telegram_id, context.user_data)
+    if query:
+        await query.answer()
+        tpl = db.get_template(int(query.data.rsplit("_", 1)[1]))
+        field, text, reply = "desc", tpl["body"] if tpl else "", query.message.reply_text
+    else:
+        text, reply = update.message.text.strip(), update.message.reply_text
+    if not picked or not field or not text:
+        await reply("Выбор устарел, открой массовую настройку заново.")
+        return ConversationHandler.END
+    fields, error = _parse_rule_value(field, text, telegram_id)
+    if error:
+        await reply(f"❌ {error} Попробуй ещё раз или /cancel.")
+        return BULK_VALUE
+    if field == "nday":
+        what = f"Видео в день: {fields['videos_per_day']}"
+    elif field == "dur":
+        lo, hi = fields["min_duration"], fields["max_duration"]
+        what = ("Длительность: любая" if lo is None and hi is None
+                else f"Длительность: {lo or 0}..{'∞' if hi is None else hi} сек")
+    else:
+        what = f"Описание: {fields['description'][:300]}" if fields["description"] else "Убрать описание"
+    msg, kb = _bulk_confirm(context.user_data, picked, what, fields=fields)
+    await reply(msg, reply_markup=kb)
+    return ConversationHandler.END
+
+
+# ─── «Микс»: несколько источников → несколько групп ───────────────────────────
+# Микс — источник с kind='mix', каждая его группа — обычное правило на этот источник, поэтому
+# плашка, описание, массовая настройка и очередь работают как у всех. Как выбираются ролики —
+# scheduler._pick_videos. Владелец кнопок mix_* проверяется в _owns_callback_target.
+
+def _mix_rules(telegram_id: int, mix_id: int) -> list:
+    return [r for r in db.get_rules(telegram_id) if r["source_id"] == mix_id]
+
+
+def _plain_rules_in_mix(telegram_id: int, rules: list) -> list:
+    """Включённые обычные правила тех же групп: они делят с миксом дневной лимит."""
+    groups = {r["group_id"] for r in rules}
+    return [r for r in db.get_rules(telegram_id)
+            if r["group_id"] in groups and r["enabled"] and not _is_mix(r)]
+
+
+def mix_view(telegram_id: int, mix) -> tuple[str, InlineKeyboardMarkup]:
+    mid = mix["id"]
+    rules, sources = _mix_rules(telegram_id, mid), db.get_mix_sources(mid)
+    running = [r for r in rules if r["enabled"]]
+    plain = _plain_rules_in_mix(telegram_id, rules)
+    repeat = bool(rules) and all(r["allow_repost"] for r in rules)
+    lines = [mix["name"], "",
+             "▶️ Работает" if running else "⏸ Не запущен",
+             f"🎬 Источников: {len(sources)}",
+             f"👥 Групп: {len(rules)}" + (f" (включено {len(running)})" if 0 < len(running) < len(rules) else "")]
+    if rules:
+        counts = sorted({r["videos_per_day"] for r in rules})
+        lines += [f"🔢 Видео в день на группу: {counts[0] if len(counts) == 1 else f'{counts[0]}–{counts[-1]}'}",
+                  "♻️ Повторы: " + (f"в другой группе через {scheduler.MIX_REPEAT_DAYS} дн." if repeat
+                                    else "никогда")]
+    if rules and sources:
+        fresh, days = scheduler.mix_stock(rules)
+        lines.append(f"📂 Новых роликов: {fresh}" + (f", хватит примерно на {days} дн." if days is not None else ""))
+        if days is not None and days < scheduler.MIX_LOW_DAYS and not repeat:
+            lines.append("⚠️ Ролики скоро кончатся: добавь источники или включи повторы.")
+    if plain:
+        lines += ["", f"⚠️ У этих групп есть обычные правила ({len(plain)}). Вместе выйдет не больше "
+                      f"{scheduler.day_limit(telegram_id)} роликов в день на группу, и миксу может не хватить места."]
+
+    def b(text, action):
+        return InlineKeyboardButton(text, callback_data=f"mix_{action}_{mid}")
+    rows = [[b("⏸ Остановить", "pause") if running else b("▶️ Запустить", "run")],
+            [b("🎬 Источники", "srcs"), b("👥 Группы", "grps")]]
+    if rules:
+        rows += [[b("⚙️ Настройки всех групп", "set")], [b("🔧 Настроить одну группу", "each")],
+                 [b("♻️ Запретить повторы" if repeat else "♻️ Разрешить повторы", "rep")]]
+    if plain:
+        rows.append([b("⛔ Выключить обычные правила этих групп", "old")])
+    rows += [[b("✏️ Название", "name"), b("🗑 Удалить", "del")],
+             [InlineKeyboardButton("⬅️ К списку", callback_data="rule_list")]]
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+def _mix_picker(telegram_id: int, mix, kind: str, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    """Галочки: kind 's' — источники, 'g' — группы микса."""
+    mid = mix["id"]
+    if kind == "s":
+        items, picked = db.get_sources(telegram_id, for_account_id=mix["account_id"]), {
+            s["id"] for s in db.get_mix_sources(mid)}
+        busy, title = {}, "Отметь источники, из которых брать ролики:"
+    else:
+        items = db.get_groups(telegram_id, account_id=mix["account_id"])
+        rules = [r for r in db.get_rules(telegram_id) if _is_mix(r)]
+        picked = {r["group_id"] for r in rules if r["source_id"] == mid}
+        busy = {r["group_id"]: r["source_name"] for r in rules if r["source_id"] != mid}
+        title = "Отметь группы, в которые публиковать:"
+    if not items:
+        what = f"источников ({BTN_SOURCES})" if kind == "s" else f"групп ({BTN_GROUPS})"
+        title = f"На этом VK-аккаунте пока нет {what}. Добавь их и вернись сюда."
+    chunk, page, pages = _paginate(list(items), page, RULES_PAGE_SIZE)
+    rows = []
+    for x in chunk:
+        mark = "✅" if x["id"] in picked else "🔒" if x["id"] in busy else "⬜"
+        label = f"{mark} {x['name']}" + (f" · {busy[x['id']]}" if x["id"] in busy else "")
+        rows.append([InlineKeyboardButton(label, callback_data=f"mix_{kind}_{mid}_{x['id']}")])
+    rows += _nav_row(f"mix_{'srcs' if kind == 's' else 'grps'}_{mid}", page, pages)
+    if kind == "s" and not _mix_rules(telegram_id, mid):
+        rows.append([InlineKeyboardButton("➡️ Дальше: группы", callback_data=f"mix_grps_{mid}")])
+    rows.append([InlineKeyboardButton(f"✅ Готово (отмечено {len(picked)})", callback_data=f"mix_done_{mid}")])
+    return f"{mix['name']}\n\n{title}", InlineKeyboardMarkup(rows)
+
+
+def _mix_toggle_group(telegram_id: int, mix, group_id: int) -> str | None:
+    """Добавить группу в микс или убрать. Вернуть причину отказа."""
+    rules = [r for r in db.get_rules(telegram_id) if _is_mix(r)]
+    own = [r for r in rules if r["source_id"] == mix["id"]]
+    current = next((r for r in own if r["group_id"] == group_id), None)
+    if current:
+        db.delete_rule(current["id"])
+        return None
+    other = next((r for r in rules if r["group_id"] == group_id), None)
+    if other:
+        return f"Группа уже в «{other['source_name']}». Сначала убери её оттуда."
+    group = db.get_group(group_id)
+    if not group or group["telegram_id"] != telegram_id or group["account_id"] != mix["account_id"]:
+        return "Группа не найдена."
+    try:
+        rid = db.add_rule(telegram_id, mix["id"], group_id, enabled=any(r["enabled"] for r in own),
+                          videos_per_day=scheduler.day_limit(telegram_id))
+    except sqlite3.IntegrityError:   # второе нажатие, пока шло первое
+        return None
+    if own:   # новая группа берёт общие настройки микса
+        _bulk_apply(telegram_id, {"ids": [rid], "fields": None, "copy_from": own[0]["id"]})
+    return None
+
+
+async def mix_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query, telegram_id = update.callback_query, update.effective_user.id
+    _, action, mid, *rest = query.data.split("_")
+    mix, arg = db.get_source(int(mid)), int(rest[0]) if rest else 0
+    rules = _mix_rules(telegram_id, mix["id"])
+    note = ""
+
+    if action in ("s", "g"):
+        if action == "g":
+            error = _mix_toggle_group(telegram_id, mix, arg)
+            if error:
+                await query.answer(error, show_alert=True)
+                return
+            items = db.get_groups(telegram_id, account_id=mix["account_id"])
+        else:
+            items = db.get_sources(telegram_id, for_account_id=mix["account_id"])
+            if arg not in {s["id"] for s in items}:
+                await query.answer("Источник не найден", show_alert=True)
+                return
+            db.set_mix_source(mix["id"], arg, arg not in {s["id"] for s in db.get_mix_sources(mix["id"])})
+        await query.answer()
+        index = next((i for i, x in enumerate(items) if x["id"] == arg), 0)
+        await _edit_quiet(query, *_mix_picker(telegram_id, mix, action, index // RULES_PAGE_SIZE))
+        return
+    if action in ("srcs", "grps"):
+        await query.answer()
+        await _edit_quiet(query, *_mix_picker(telegram_id, mix, action[0], arg))
+        return
+
+    if action == "run":
+        if not rules or not db.get_mix_sources(mix["id"]):
+            await query.answer("Сначала отметь хотя бы один источник и одну группу", show_alert=True)
+            return
+        for r in rules:
+            db.update_rule(r["id"], enabled=1)
+        note = "▶️ Микс запущен."
+    elif action == "pause":
+        for r in rules:
+            db.update_rule(r["id"], enabled=0)
+        note = "⏸ Микс остановлен. Ролики, которые уже стоят в плане, ещё выйдут."
+    elif action == "rep":
+        on = not all(r["allow_repost"] for r in rules)
+        for r in rules:
+            db.update_rule(r["id"], allow_repost=int(on))
+    elif action == "old":
+        plain = _plain_rules_in_mix(telegram_id, rules)
+        for r in plain:
+            db.update_rule(r["id"], enabled=0)
+        note = (f"⛔ Выключено обычных правил: {len(plain)}. Их ролики, которые уже стоят в плане, "
+                "ещё выйдут, поэтому полностью микс заработает завтра.")
+    elif action == "set":
+        if not rules:
+            await query.answer("Сначала добавь группы", show_alert=True)
+            return
+        await query.answer()
+        context.user_data["current_account_id"] = mix["account_id"]
+        context.user_data["bulk_rules"] = [r["id"] for r in rules]
+        await _edit_quiet(query, _bulk_menu_text(rules), bulk_menu_kb())
+        return
+    elif action == "each":
+        await query.answer()
+        chunk, page, pages = _paginate(rules, arg, RULES_PAGE_SIZE)
+        rows = [[InlineKeyboardButton(
+            f"{'🟢' if r['enabled'] else '⚪'} {r['group_name']} · {r['videos_per_day']}/день",
+            callback_data=f"rule_open_{r['id']}")] for r in chunk]
+        rows += _nav_row(f"mix_each_{mix['id']}", page, pages)
+        rows.append([InlineKeyboardButton("⬅️ К миксу", callback_data=f"mix_open_{mix['id']}")])
+        await _edit_quiet(query, f"{mix['name']}\n\nКакую группу настроить отдельно?", InlineKeyboardMarkup(rows))
+        return
+    elif action == "del":
+        await query.answer()
+        await _edit_quiet(query, f"Удалить {mix['name']}? Источники, группы и история роликов останутся, "
+                                 "запланированные ролики микса снимутся.",
+                          InlineKeyboardMarkup([
+                              [InlineKeyboardButton("🗑 Да, удалить", callback_data=f"mix_delok_{mix['id']}")],
+                              [InlineKeyboardButton("⬅️ Отмена", callback_data=f"mix_open_{mix['id']}")]]))
+        return
+    elif action == "delok":
+        db.delete_source(mix["id"])
+        await query.answer("Удалено")
+        await _edit_quiet(query, "Твои правила публикации:", rules_kb(telegram_id, mix["account_id"]))
+        return
+
+    await query.answer()
+    text, kb = mix_view(telegram_id, mix)
+    await _edit_quiet(query, f"{text}\n\n{note}" if note else text, kb)
+    if action in ("run", "done"):
+        planned = await _bulk_plan(context.job_queue, [r["id"] for r in rules])
+        if planned:
+            await query.message.reply_text(f"🗓 Запланировано: {planned} видео.")
+        elif action == "run":
+            await query.message.reply_text(
+                "🗓 Сейчас ставить нечего: дневной лимит групп занят или в источниках ещё нет новых "
+                "роликов. Бот составит план сам, ночью.")
+
+
+async def mix_name_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Новый микс (mix_new) или переименование (mix_name_<id>)."""
+    query = update.callback_query
+    if query.data == "mix_new" and not db.get_accounts(update.effective_user.id):
+        await query.answer(f"Сначала добавь VK-аккаунт ({BTN_ACCOUNTS})", show_alert=True)
+        return ConversationHandler.END
+    await query.answer()
+    context.user_data["mix_edit"] = None if query.data == "mix_new" else int(query.data.rsplit("_", 1)[1])
+    await query.edit_message_text("Как назвать микс? Например: Roblox")
+    return MIX_NAME
+
+
+async def mix_name_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    telegram_id, name = update.effective_user.id, update.message.text.strip()
+    if name in MENU_BUTTON_TEXTS:
+        await update.message.reply_text("Отменено.", reply_markup=main_keyboard(telegram_id))
+        return ConversationHandler.END
+    name = f"🎲 {name[:40]}"
+    mix_id = context.user_data.pop("mix_edit", None)
+    if mix_id:
+        if not db.get_source(mix_id):
+            await update.message.reply_text("Этот микс уже удалён.")
+            return ConversationHandler.END
+        db.rename_source(mix_id, name)
+        text, kb = mix_view(telegram_id, db.get_source(mix_id))
+    else:
+        account = _get_current_account(telegram_id, context.user_data)
+        mix_id = db.add_source(telegram_id, name, "", None, kind="mix", account_id=account["id"])
+        text, kb = _mix_picker(telegram_id, db.get_source(mix_id), "s")
+    await update.message.reply_text(text, reply_markup=kb)
+    return ConversationHandler.END
 
 
 # ─── Заготовки описаний ───────────────────────────────────────────────────────
@@ -1559,28 +2214,32 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     acc_label = f"🔑 Аккаунт: {cur['name']}\n" if cur else ""
     pause_note = "⏸ Публикация ОСТАНОВЛЕНА (/startBot — включить)\n\n" if scheduler.is_publishing_paused() else ""
     lines = [f"{pause_note}{_subscription_line(telegram_id)}📊 Статус автопубликации:\n{acc_label}"]
-    for r in rules:
-        mark = "🟢" if r["enabled"] else "⚪"
-        published = db.count_published(r["id"])
-        queued = len(db.get_scheduled_ids(r["id"]))
-        available = "?"
+    for bunch in _grouped(rules):
+        r = bunch[0]
+        mark = "🟢" if any(x["enabled"] for x in bunch) else "⚪"
+        published = sum(db.count_published(x["id"]) for x in bunch)
+        queued = sum(len(db.get_scheduled_ids(x["id"])) for x in bunch)
         try:
-            exclude = db.get_published_ids(r["id"]) | db.get_scheduled_ids(r["id"])
-            src = db.get_source(r["source_id"])
-            cands = fetch_candidates(
-                src["db_path"], username=src["username"],
-                min_duration=r["min_duration"], max_duration=r["max_duration"],
-                order_dir=r["order_dir"], exclude_ids=exclude,
-            )
-            available = str(len(cands))
+            available = str(scheduler.available_count(r))
         except SourceError:
             available = "нет доступа к базе"
         lines.append(
-            f"{mark} {r['source_name']} → {r['group_name']}\n"
-            f"    {r['videos_per_day']}/день, слоты {r['slots']} · "
+            f"{mark} {r['source_name']} → {_rules_target(bunch)}\n"
+            f"    {r['videos_per_day']}/день · "
             f"опубл. {published} · в очереди {queued} · осталось {available}"
         )
-    await update.message.reply_text("\n".join(lines))
+    for text in _split_message(lines):
+        await update.message.reply_text(text)
+
+
+def _split_message(lines: list[str], limit: int = 4000) -> list[str]:
+    """Собрать строки в сообщения: Telegram не принимает длиннее 4096 символов."""
+    parts = [""]
+    for line in lines:
+        if parts[-1] and len(parts[-1]) + len(line) + 1 > limit:
+            parts.append("")
+        parts[-1] += ("\n" if parts[-1] else "") + line[:limit]
+    return parts
 
 
 # ─── Статистика публикаций ────────────────────────────────────────────────────
@@ -1612,41 +2271,33 @@ def _build_stats_text(telegram_id: int, period: str, user_data: dict) -> str:
     lines = [f"📈 Статистика публикаций · {_STATS_PERIODS[period]}\n"]
     total_pub = total_q = total_avail = 0
 
-    for r in rules:
-        published = (
-            db.count_published(r["id"]) if period == "all"
-            else db.count_published_between(r["id"], start_ts, end_ts)
-        )
-        queued = len(db.get_scheduled_ids(r["id"]))
-        available_n = 0
-        available_s = "?"
+    bunches = _grouped(rules)
+    for bunch in bunches:
+        r = bunch[0]
+        published = sum(
+            db.count_published(x["id"]) if period == "all"
+            else db.count_published_between(x["id"], start_ts, end_ts) for x in bunch)
+        queued = sum(len(db.get_scheduled_ids(x["id"])) for x in bunch)
         try:
-            exclude = db.get_published_ids(r["id"]) | db.get_scheduled_ids(r["id"])
-            src = db.get_source(r["source_id"])
-            cands = fetch_candidates(
-                src["db_path"], username=src["username"],
-                min_duration=r["min_duration"], max_duration=r["max_duration"],
-                order_dir=r["order_dir"], exclude_ids=exclude,
-            )
-            available_n = len(cands)
+            available_n = scheduler.available_count(r)
             available_s = str(available_n)
         except SourceError:
-            available_s = "?"
+            available_n, available_s = 0, "?"
 
         total_pub += published
         total_q += queued
         total_avail += available_n
-        mark = "🟢" if r["enabled"] else "⚪"
+        mark = "🟢" if any(x["enabled"] for x in bunch) else "⚪"
         lines.append(
-            f"{mark} {r['source_name']} → {r['group_name']}\n"
+            f"{mark} {r['source_name']} → {_rules_target(bunch)}\n"
             f"   ✅ Выложено: {published}   📅 В очереди: {queued}   📂 Осталось: {available_s}"
         )
 
-    if len(rules) > 1:
-        lines.append(
-            f"\n📊 Итого: выложено {total_pub} · в очереди {total_q} · осталось {total_avail}"
-        )
-    return "\n".join(lines)
+    parts = _split_message(lines, 3800)
+    text = parts[0] + ("\n…список обрезан: слишком много правил" if len(parts) > 1 else "")
+    if len(bunches) > 1:
+        text += f"\n\n📊 Итого: выложено {total_pub} · в очереди {total_q} · осталось {total_avail}"
+    return text
 
 
 def _stats_keyboard(current_period: str) -> InlineKeyboardMarkup:
@@ -1877,13 +2528,21 @@ _OWNED_CALLBACKS = (
     (re.compile(r"^acc_(?:switch|rename|token|del)_"), "get_account"),
     (re.compile(r"^(?:g_(?:del|rename)|rule_grp)_"), "get_group"),
     (re.compile(r"^(?:src_(?:del|refresh|start)|rule_src)_"), "get_source"),
-    (re.compile(r"^(?:t_(?:del|edit)|rule_tpl)_"), "get_template"),
-    (re.compile(r"^(?:bn_|rule_(?:open|toggle|order|repost|now|del|nday|slots|dur|btitle|bhint"
+    (re.compile(r"^(?:t_(?:del|edit)|rule_tpl|blk_tpl)_"), "get_template"),
+    (re.compile(r"^(?:bn_|blk_(?:t|from)_|rule_(?:open|toggle|order|repost|now|del|nday|slots|dur|btitle|bhint"
                 r"|bbtn|desc(?!_(?:manual|clear)$))_)"), "get_rule"),
 )
 
 
+_MIX_CALLBACK_RE = re.compile(r"mix_[a-z]+_([0-9]{1,18})(?:_[0-9]{1,18})?")
+
+
 def _owns_callback_target(telegram_id: int, data: str) -> bool:
+    if data.startswith("mix_") and data != "mix_new":
+        # Первое число — микс. Второе (источник, группа, страница) сверяет сам mix_button.
+        found = _MIX_CALLBACK_RE.fullmatch(data)
+        mix = db.get_source(int(found[1])) if found else None
+        return bool(mix) and mix["kind"] == "mix" and mix["telegram_id"] == telegram_id
     for pattern, getter in _OWNED_CALLBACKS:
         if pattern.match(data):
             row_id = data.rsplit("_", 1)[1]
@@ -1924,6 +2583,10 @@ async def _reply_denied(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     expired = db.get_subscription(user.id) is not None
     if not expired and not (message.text or "").startswith("/start"):
         return
+    # Сначала «новый ли», потом привязка: она сама создаёт запись о пользователе.
+    # И то и другое до паузы в минуту, иначе ссылка сразу после обычного /start потеряется.
+    is_new = not expired and _remember_user(user)
+    invited = not expired and _bind_referrer(update)
     now = time.time()
     if now - _denied_replied.get(user.id, 0) < 60:
         return
@@ -1932,19 +2595,35 @@ async def _reply_denied(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await message.reply_text("⛔ Подписка закончилась. Группы и правила сохранены — "
                                  "после продления всё продолжится.")
         return
-    is_new = _remember_user(user)
     await message.reply_text(
         f"Доступ к боту — по подписке, её выдаёт администратор.\nТвой ID: {user.id}\n\n"
-        "Запрос отправлен. Когда доступ откроют, придёт сообщение.")
+        "Запрос отправлен. Когда доступ откроют, придёт сообщение."
+        + (f"\n\n🎁 Ты пришёл по приглашению: скидка {referrals.DISCOUNT_PERCENT}% на первый месяц."
+           if invited else ""))
     if is_new:
         who = f"{user.full_name}" + (f" (@{user.username})" if user.username else "")
         try:
             await context.bot.send_message(
-                scheduler.OWNER_ID, f"🙋 Просит доступ: {who}\nID: {user.id}\n\n"
+                scheduler.OWNER_ID, f"🙋 Просит доступ: {who}\nID: {user.id}\n"
+                                    + ("Пришёл по приглашению.\n" if invited else "") + "\n"
                                     f"Выдать: /grant {user.id} trial 3",
                 reply_markup=_users_button("Открыть в панели", user.id))
         except Exception:
             logger.info("Владельцу не доставлен запрос доступа от %s", user.id)
+
+
+def _bind_referrer(update: Update) -> bool:
+    """Запомнить пригласившего из ссылки t.me/бот?start=ref_ID."""
+    user, referrer = update.effective_user, referrals.referrer_from_start(getattr(update.message, "text", None))
+    return bool(referrer) and referrals.bind(user.id, referrer, scheduler.is_admin)
+
+
+def _wants_referral(update: Update) -> bool:
+    query, message = getattr(update, "callback_query", None), getattr(update, "message", None)
+    if query:
+        return bool(re.fullmatch(r"ref_(open|cash|cashok|days|daysok)", query.data or ""))
+    text = (getattr(message, "text", None) or "").strip()
+    return text == BTN_REF or text.split("@")[0] == "/ref"
 
 
 async def access_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1959,6 +2638,8 @@ async def access_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         logger.warning("Чужая или удалённая запись: telegram_id=%s кнопка=%r", user.id, query.data)
         await query.answer("Не найдено — открой список заново", show_alert=True)
         raise ApplicationHandlerStop
+    if user and _wants_referral(update) and db.get_subscription(user.id):
+        return   # подписка кончилась, но заработанный бонус забрать можно
     logger.info("Доступ закрыт для telegram_id=%s", user.id if user else None)
     try:
         await _reply_denied(update, context)
@@ -2121,8 +2802,9 @@ def _subscription_line(telegram_id: int) -> str:
         return ""
     until = f"{datetime.fromtimestamp(sub['expires_at'], tz=MOSCOW_TZ):%d.%m.%Y}"
     return (f"🎫 Подписка «{subscriptions.plan_title(sub['plan'])}» до {until} · "
-            f"групп {db.count_groups(telegram_id)} из {db.group_limit(telegram_id)} · "
-            f"до {sub['videos_per_day']} роликов в день на группу\n\n")
+            f"VK-аккаунтов {len(db.get_accounts(telegram_id))} из {sub['accounts']} · "
+            f"групп {db.count_groups(telegram_id)} (до {db.group_limit(telegram_id)} на аккаунт) · "
+            f"до {scheduler.day_limit(telegram_id)} роликов в день на группу\n\n")
 
 
 async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2138,39 +2820,314 @@ async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         line = f"{marks[u['status']]} {u['name'] or 'без имени'} · {u['id']}"
         if u["status"] in ("active", "expired"):
             until = datetime.fromtimestamp(u["expires_at"], tz=MOSCOW_TZ)
-            line += f" · {u['plan_title']} до {until:%d.%m.%Y}"
+            line += f" · {u['plan_title']}{' ×' + str(u['accounts']) if u['accounts'] > 1 else ''} до {until:%d.%m.%Y}"
         lines.append(line)
     if len(users) > 30:
         lines.append(f"…и ещё {len(users) - 30} — в панели")
     lines += ["", "🟢 подписка · 🔴 закончилась · ⚪ белый список · 🙋 ждёт доступа",
-              f"Выдать: /grant ID тариф дни (тарифы: {', '.join(subscriptions.PLANS)})"]
+              f"Выдать: /grant ID тариф дни [аккаунтов] (тарифы: {', '.join(subscriptions.PLANS)})",
+              "Записать оплату: /paid ID сумма · возврат: /refund номер",
+              "Какими режимами пользуются: /modes · рефералка: /ref"]
     kb = _users_button("Открыть панель")
     if not kb:
         lines.append("Панель не подключена: задай WEBAPP_URL (см. README).")
     await update.message.reply_text("\n".join(lines)[:4096], reply_markup=kb)
 
 
+_MODES = {"rule": "🎯 Обычные правила", "mix": "🎲 Микс"}
+
+
+def modes_text() -> str:
+    """Какой режим публикации популярнее и какой быстрее растёт — для владельца."""
+    now = int(time.time())
+    week, month = db.get_mode_stats(now - 7 * 86400), db.get_mode_stats(now - 30 * 86400)
+
+    def total(stats, mode, key):
+        return sum(v[key] for (_, m), v in stats.items() if m == mode)
+
+    lines = ["🧭 Режимы публикации", ""]
+    all_posts = sum(v["posts"] for v in month.values())
+    for mode, title in _MODES.items():
+        users = sum(1 for (_, m), v in week.items() if m == mode and v["groups"])
+        posts = total(month, mode, "posts")
+        share = f" ({scheduler._percent(posts, all_posts)}%)" if all_posts else ""
+        lines += [title,
+                  f"   Сейчас: людей {users}, групп {total(week, mode, 'groups')}",
+                  f"   Новых групп: за 7 дн +{total(week, mode, 'new')}, за 30 дн +{total(month, mode, 'new')}",
+                  f"   Роликов: за 7 дн {total(week, mode, 'posts')}, за 30 дн {posts}{share}", ""]
+    new = {mode: total(week, mode, "new") for mode in _MODES}
+    if new["rule"] != new["mix"]:
+        lines += [f"🚀 За неделю быстрее растёт: {_MODES[max(new, key=new.get)]}", ""]
+    people = sorted({uid for (uid, _), v in month.items() if v["groups"] or v["posts"]},
+                    key=lambda uid: -sum(v["posts"] for (u, _), v in month.items() if u == uid))
+    if people:
+        lines.append("По людям (групп сейчас / роликов за 30 дн):")
+    for uid in people[:20]:
+        user = db.get_user(uid)
+        parts = [f"{title} {v['groups']} / {v['posts']}" for mode, title in _MODES.items()
+                 if (v := month.get((uid, mode))) and (v["groups"] or v["posts"])]
+        lines.append(f"• {(user['name'] if user else None) or uid}: {', '.join(parts)}")
+    if len(people) > 20:
+        lines.append(f"…и ещё {len(people) - 20}")
+    return "\n".join(lines)
+
+
+async def cmd_modes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if scheduler.is_owner(update.effective_user.id):
+        await update.message.reply_text(modes_text()[:4096])
+
+
 async def cmd_grant(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/grant <id> <тариф> <дни> — выдать подписку без панели."""
+    """/grant <id> <тариф> <дни> [аккаунтов] — выдать подписку без панели."""
     if not scheduler.is_owner(update.effective_user.id):
         return
     try:
         uid, plan, days = int(context.args[0]), context.args[1].lower(), int(context.args[2])
+        accounts = int(context.args[3]) if len(context.args) > 3 else None
     except (IndexError, ValueError):
         await update.message.reply_text(
-            "Формат: /grant ID тариф дни\nНапример: /grant 123456789 trial 3\n"
+            "Формат: /grant ID тариф дни [сколько VK-аккаунтов]\n"
+            "Например: /grant 123456789 trial 3\n"
+            "Добавить второй аккаунт без продления: /grant 123456789 net 0 2\n"
             f"Тарифы: {', '.join(subscriptions.PLANS)}")
         return
     try:
+        quote = referrals.quote(uid, plan, days, accounts)   # до выдачи: зависит от старой подписки
         sub, notified = await webapp_server.grant_and_notify(
-            context.application, uid, plan, days, update.effective_user.id)
+            context.application, uid, plan, days, update.effective_user.id, accounts)
     except subscriptions.SubscriptionError as exc:
         await update.message.reply_text(f"❌ {exc}")
         return
     until = f"{datetime.fromtimestamp(sub['expires_at'], tz=MOSCOW_TZ):%d.%m.%Y}"
+    price = (f"\n💰 По тарифу это {quote['amount']} ₽. Когда получишь деньги: /paid {uid} {quote['amount']}"
+             if quote["amount"] else "")
     await update.message.reply_text(
-        f"✅ {uid}: «{subscriptions.plan_title(plan)}» до {until}."
+        f"✅ {uid}: «{subscriptions.plan_title(plan)}» до {until}, VK-аккаунтов: {sub['accounts']}.{price}"
         + ("" if notified else "\n⚠️ Сообщение ему не доставлено: пусть нажмёт /start в боте."))
+
+
+# ─── Рефералка (referrals.py) ─────────────────────────────────────────────────
+
+def ref_view(telegram_id: int, bot_username: str) -> tuple[str, InlineKeyboardMarkup]:
+    s, (cash, credit) = referrals.summary(telegram_id), referrals.percents(telegram_id)
+    link = f"https://t.me/{bot_username}?start=ref_{telegram_id}"
+    lines = ["🤝 Пригласи друга", "",
+             f"Ты получаешь {cash}% с каждой его оплаты, пока он платит. Или {credit}%, если берёшь "
+             "бонус на свою подписку.",
+             f"Друг получает скидку {referrals.DISCOUNT_PERCENT}% на первый месяц.", "",
+             f"Твоя ссылка:\n{link}", "",
+             f"👥 Пришло: {s['invited']} · сейчас платят: {s['paying']}",
+             f"💰 Доступно: {s['cash']} ₽ деньгами или {s['credit']} ₽ на подписку"]
+    if s["hold"]:
+        lines.append(f"⏳ Ещё {s['hold']} ₽ откроются через {referrals.HOLD_DAYS} дн. после оплаты друга")
+    if s["requested"]:
+        lines.append(f"📤 Ждёт выплаты: {s['requested']} ₽")
+    if s["paid"]:
+        lines.append(f"✅ Выплачено за всё время: {s['paid']} ₽")
+    if s["cash"] < referrals.MIN_PAYOUT:
+        lines += ["", f"Деньгами можно вывести от {referrals.MIN_PAYOUT} ₽."]
+    rows = [[InlineKeyboardButton("📨 Отправить другу", url="https://t.me/share/url?" + urlencode(
+        {"url": link, "text": "Бот сам публикует видео из TikTok и YouTube в группы VK. "
+                              f"По этой ссылке скидка {referrals.DISCOUNT_PERCENT}% на первый месяц."}))]]
+    if s["cash"] >= max(1, referrals.MIN_PAYOUT):
+        rows.append([InlineKeyboardButton(f"💸 Вывести {s['cash']} ₽", callback_data="ref_cash")])
+    days = referrals.credit_days(telegram_id, s["credit"])
+    if days:
+        rows.append([InlineKeyboardButton(f"🎫 На свою подписку: +{days} дн.", callback_data="ref_days")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+def _payout_kb(payout_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ Готово", callback_data=f"ref_paid_{payout_id}"),
+        InlineKeyboardButton("❌ Отклонить", callback_data=f"ref_rej_{payout_id}")]])
+
+
+def _who(telegram_id: int) -> str:
+    user = db.get_user(telegram_id)
+    name = (user["name"] if user else None) or "без имени"
+    return f"{name}{' @' + user['username'] if user and user['username'] else ''} (id {telegram_id})"
+
+
+def _payout_text(p) -> str:
+    if p["kind"] == "cash":
+        return (f"💸 Вывод №{p['id']}: {p['amount']} ₽\n{_who(p['telegram_id'])}\n\n"
+                "Напиши человеку, переведи деньги сам и нажми «Готово».")
+    return (f"🎫 Заявка №{p['id']}: бонус {p['amount']} ₽ на подписку, это "
+            f"{referrals.credit_days(p['telegram_id'], p['amount'])} дн.\n{_who(p['telegram_id'])}\n\n"
+            "Подписка у человека закончилась. «Готово» — продлить её.")
+
+
+def partners_text() -> str:
+    got, bonus = referrals.income(int(time.time()) - 30 * 86400)
+    lines = ["🤝 Рефералка", "", f"За 30 дн. получено {got} ₽, бонусов начислено {bonus} ₽", ""]
+    people = referrals.partners()
+    for p in people[:25]:
+        lines.append(f"• {_who(p['id'])}: пришло {p['invited']}, платят {p['paying']}, "
+                     f"должен {p['cash'] + p['hold'] + p['requested']} ₽, выплачено {p['paid']} ₽")
+    if len(people) > 25:
+        lines.append(f"…и ещё {len(people) - 25}")
+    if not people:
+        lines.append("Пока никто никого не пригласил.")
+    lines += ["", "/paid ID сумма — записать оплату", "/refund номер — отменить оплату и бонус",
+              "/refrate ID процент — личный процент партнёра (без процента — вернуть обычный)"]
+    return "\n".join(lines)
+
+
+async def cmd_ref(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    uid = update.effective_user.id
+    if scheduler.is_owner(uid):
+        await update.message.reply_text(partners_text()[:4096])
+        for p in referrals.pending_payouts()[:20]:
+            await update.message.reply_text(_payout_text(p), reply_markup=_payout_kb(p["id"]))
+        return
+    if scheduler.is_admin(uid) or not db.get_subscription(uid):
+        await update.message.reply_text("Приглашать друзей можно, если у тебя есть подписка.")
+        return
+    text, kb = ref_view(uid, context.bot.username)
+    await update.message.reply_text(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+async def _extend_by_credit(app, payout: dict) -> int:
+    """Продлить подписку на бонус из заявки. Вернуть дни."""
+    uid = payout["telegram_id"]
+    days = referrals.credit_days(uid, payout["amount"])
+    await webapp_server.grant_and_notify(app, uid, db.get_subscription(uid)["plan"], days, uid)
+    return days
+
+
+async def ref_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query, uid, data = update.callback_query, update.effective_user.id, update.callback_query.data
+    if data.startswith(("ref_paid_", "ref_rej_")):
+        await _close_payout(query, context, uid, data)
+        return
+    s = referrals.summary(uid)
+    back = [InlineKeyboardButton("⬅️ Назад", callback_data="ref_open")]
+    if data == "ref_cash":
+        await query.answer()
+        await _edit_quiet(query, f"Вывести {s['cash']} ₽ деньгами?\n\nАдминистратор напишет тебе и переведёт. "
+                                 "Номер карты сюда не присылай.",
+                          InlineKeyboardMarkup([[InlineKeyboardButton("✅ Да, вывести", callback_data="ref_cashok")], back]))
+        return
+    if data == "ref_days":
+        await query.answer()
+        await _edit_quiet(query, f"Потратить бонус {s['credit']} ₽ на свою подписку? Это "
+                                 f"+{referrals.credit_days(uid, s['credit'])} дн. Вывести его деньгами потом нельзя.",
+                          InlineKeyboardMarkup([[InlineKeyboardButton("✅ Да, продлить", callback_data="ref_daysok")], back]))
+        return
+    note = ""
+    if data in ("ref_cashok", "ref_daysok"):
+        try:
+            payout = referrals.claim(uid, "cash" if data == "ref_cashok" else "credit")
+        except referrals.ReferralError as exc:
+            await query.answer(str(exc), show_alert=True)
+            return
+        # Продлевает сам бот, только пока подписка жива: отключённого админом он не вернёт.
+        if payout["kind"] == "credit" and subscriptions.is_active(db.get_subscription(uid)):
+            try:
+                days = await _extend_by_credit(context.application, payout)
+            except Exception:
+                logger.exception("Бонус №%s не применён", payout["id"])
+                referrals.finish(payout["id"], False)
+                await query.answer("Не получилось, бонус остался у тебя. Попробуй позже.", show_alert=True)
+                return
+            referrals.finish(payout["id"], True)
+            note = f"✅ Подписка продлена на {days} дн.\n\n"
+        else:
+            note = "✅ Заявка отправлена администратору.\n\n"
+            try:
+                await context.bot.send_message(scheduler.OWNER_ID, _payout_text(payout),
+                                               reply_markup=_payout_kb(payout["id"]))
+            except Exception:   # заявка сохранена, владелец увидит её в /ref
+                logger.exception("Владельцу не доставлена заявка №%s", payout["id"])
+    await query.answer()
+    text, kb = ref_view(uid, context.bot.username)
+    await _edit_quiet(query, note + text, kb)
+
+
+async def _close_payout(query, context, uid: int, data: str) -> None:
+    if not scheduler.is_owner(uid):
+        await query.answer("Недоступно", show_alert=True)
+        return
+    done = data.startswith("ref_paid_")
+    payout = referrals.finish(int(data.rsplit("_", 1)[1]), done)
+    if not payout:
+        await query.answer("Эта заявка уже закрыта", show_alert=True)
+        return
+    await query.answer("Готово")
+    if done and payout["kind"] == "credit":
+        try:
+            await _extend_by_credit(context.application, payout)   # сообщение человеку уйдёт оттуда
+        except Exception:
+            logger.exception("Бонус №%s не применён", payout["id"])
+            await query.message.reply_text(
+                f"⚠️ Заявка №{payout['id']} закрыта, но продлить не вышло. Продли сам: "
+                f"/grant {payout['telegram_id']} тариф дни (бонус {payout['amount']} ₽)")
+    else:
+        try:
+            await context.bot.send_message(
+                payout["telegram_id"],
+                f"✅ Выплата {payout['amount']} ₽ отправлена. Спасибо, что приглашаешь друзей!" if done
+                else f"❌ Заявка на {payout['amount']} ₽ отклонена, бонус вернулся на баланс: /ref")
+        except Exception:
+            logger.info("Сообщение о выплате не доставлено: %s", payout["telegram_id"])
+    await _edit_quiet(query, f"{'✅ Закрыта' if done else '❌ Отклонена'}: №{payout['id']}, "
+                             f"{payout['amount']} ₽, {_who(payout['telegram_id'])}", InlineKeyboardMarkup([]))
+
+
+async def cmd_paid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/paid <id> <сумма> — записать полученные деньги."""
+    if not scheduler.is_owner(update.effective_user.id):
+        return
+    try:
+        uid, amount = map(int, context.args)
+    except (TypeError, ValueError):
+        await update.message.reply_text("Формат: /paid ID сумма\nНапример: /paid 123456789 890")
+        return
+    try:
+        p = await webapp_server.record_payment(context.application, uid, amount)
+    except subscriptions.SubscriptionError as exc:
+        await update.message.reply_text(f"❌ {exc}")
+        return
+    bonus = (f"\n🤝 Бонус пригласившему {_who(p['referrer'])}: {p['cash']} ₽ деньгами или "
+             f"{p['credit']} ₽ на подписку." if p["referrer"] else "")
+    await update.message.reply_text(
+        f"✅ Оплата №{p['id']}: {amount} ₽ от {_who(uid)}.{bonus}\n\nОшибся или вернул деньги: /refund {p['id']}")
+
+
+async def cmd_refund(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/refund <номер оплаты> — отменить запись и бонус. Подписку и деньги не трогает."""
+    if not scheduler.is_owner(update.effective_user.id):
+        return
+    try:
+        (number,) = map(int, context.args)
+        p = referrals.cancel_payment(number)
+    except referrals.ReferralError as exc:
+        await update.message.reply_text(f"❌ {exc}")
+        return
+    except (TypeError, ValueError):
+        await update.message.reply_text("Формат: /refund номер (номер есть в ответе на /paid и в панели)")
+        return
+    await update.message.reply_text(
+        f"✅ Оплата №{number} на {p['amount']} ₽ отменена, бонус снят. Деньги верни сам. "
+        "Подписка осталась — отключить её можно в панели.")
+
+
+async def cmd_refrate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/refrate <id> [процент] — личный процент партнёра."""
+    if not scheduler.is_owner(update.effective_user.id):
+        return
+    try:
+        uid, percent = int(context.args[0]), int(context.args[1]) if len(context.args) > 1 else None
+        if not 0 < uid < 2 ** 52 or (percent is not None and not 0 <= percent <= 50):
+            raise ValueError
+    except (IndexError, TypeError, ValueError):
+        await update.message.reply_text("Формат: /refrate ID процент (от 0 до 50)")
+        return
+    referrals.set_percent(uid, percent)
+    cash, credit = referrals.percents(uid)
+    await update.message.reply_text(f"✅ {_who(uid)}: {cash}% деньгами, {credit}% на подписку. "
+                                    "Действует для новых оплат.")
 
 
 # ─── Метрика групп (только админ) ─────────────────────────────────────────────
@@ -2416,7 +3373,7 @@ def main() -> None:
 
     accounts_conv = ConversationHandler(
         entry_points=[
-            CallbackQueryHandler(acc_button, pattern=r"^(acc_add|acc_rename_|acc_token_|acc_del_|acc_switch_|acc_page_\d+|noop$)"),
+            CallbackQueryHandler(acc_button, pattern=r"^(acc_add|acc_ask|acc_rename_|acc_token_|acc_del_|acc_switch_|acc_page_\d+|noop$)"),
         ],
         states={
             ACC_NAME:         [MessageHandler(filters.TEXT & ~filters.COMMAND, acc_name)],
@@ -2459,13 +3416,20 @@ def main() -> None:
     )
 
     rule_edit_conv = ConversationHandler(
-        entry_points=[CallbackQueryHandler(rule_edit_start, pattern=r"^rule_(nday|slots|desc|dur|btitle|bhint|bbtn)_\d+$")],
+        entry_points=[
+            CallbackQueryHandler(rule_edit_start, pattern=r"^rule_(nday|slots|desc|dur|btitle|bhint|bbtn)_\d+$"),
+            CallbackQueryHandler(bulk_set_start, pattern=r"^blk_set_(nday|dur|desc)$"),
+            CallbackQueryHandler(mix_name_start, pattern=r"^mix_(new|name_\d+)$"),
+        ],
         states={
             RULE_EDIT_VALUE: [MessageHandler(filters.TEXT & ~filters.COMMAND, rule_edit_save)],
             RULE_DESC_PICK: [CallbackQueryHandler(
                 rule_desc_pick,
                 pattern=r"^(rule_tpl_\d+|rule_desc_manual|rule_desc_clear)$",
             )],
+            BULK_VALUE: [MessageHandler(filters.TEXT & ~filters.COMMAND, bulk_value),
+                         CallbackQueryHandler(bulk_value, pattern=r"^blk_tpl_\d+$")],
+            MIX_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, mix_name_save)],
         },
         fallbacks=[CommandHandler("cancel", cmd_cancel)],
         conversation_timeout=300, name="rule_edit_conv", persistent=False, allow_reentry=True,
@@ -2495,6 +3459,7 @@ def main() -> None:
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler("rules", cmd_rules))
+    app.add_handler(CommandHandler("notify", cmd_notify))
     app.add_handler(CommandHandler("errors", cmd_errors))
     app.add_handler(CommandHandler("admin", cmd_errors))
     app.add_handler(CommandHandler("stop", cmd_stop_publishing))
@@ -2504,6 +3469,13 @@ def main() -> None:
     app.add_handler(CommandHandler("reparse", cmd_reparse))
     app.add_handler(CommandHandler("users", cmd_users))
     app.add_handler(CommandHandler("grant", cmd_grant))
+    app.add_handler(CommandHandler("modes", cmd_modes))
+    app.add_handler(CommandHandler("ref", cmd_ref))
+    app.add_handler(CommandHandler("paid", cmd_paid))
+    app.add_handler(CommandHandler("refund", cmd_refund))
+    app.add_handler(CommandHandler("refrate", cmd_refrate))
+    app.add_handler(CallbackQueryHandler(
+        ref_button, pattern=r"^ref_(open|cash|cashok|days|daysok|(paid|rej)_\d{1,15})$"))
     app.add_handler(CallbackQueryHandler(banner_button, pattern=r"^bn_(open|toggle|pos|when|color|size|click|prev|refresh)_\d+$"))
     app.add_handler(CallbackQueryHandler(metrics_callback, pattern=r"^met_(refresh|text|chart_\d+)$"))
     app.add_handler(CallbackQueryHandler(stats_callback, pattern=r"^stats_period_"))
@@ -2517,9 +3489,14 @@ def main() -> None:
     app.add_handler(sources_conv)
     app.add_handler(templates_conv)
     app.add_handler(rule_edit_conv)
+    app.add_handler(CallbackQueryHandler(notify_button, pattern=r"^ntf_(posts|report|now|off)$"))
+    app.add_handler(CallbackQueryHandler(
+        bulk_button, pattern=r"^blk_(open|all|none|menu|copy|do_\w+|(t|pg|fpg|from|ok)_\d+)$"))
+    app.add_handler(CallbackQueryHandler(
+        mix_button, pattern=r"^mix_(open|run|pause|rep|old|set|each|done|del|delok|srcs|grps|s|g)_\d+(_\d+)?$"))
     app.add_handler(CallbackQueryHandler(
         rules_button,
-        pattern=r"^(rule_list|rule_add|rule_gpg_|rule_spg_|rule_page_|rule_src_|rule_grp_|rule_open_|rule_toggle_|rule_order_|rule_repost_|rule_now_|rule_del_)",
+        pattern=r"^(rule_list|rule_add$|rule_one$|rule_gpg_|rule_spg_|rule_page_|rule_src_|rule_grp_|rule_open_|rule_toggle_|rule_order_|rule_repost_|rule_now_|rule_del_)",
     ))
 
     scheduler.register_jobs(app)

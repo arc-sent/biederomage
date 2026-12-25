@@ -1,4 +1,4 @@
-"""Лимит групп на пользователя (MAX_GROUPS_PER_USER)."""
+"""Лимит групп на VK-аккаунт (MAX_GROUPS_PER_ACCOUNT)."""
 
 import pytest
 
@@ -13,7 +13,7 @@ def _account():
 
 
 def test_limit_blocks_new_group(monkeypatch):
-    monkeypatch.setattr(db, "MAX_GROUPS_PER_USER", 3)
+    monkeypatch.setattr(db, "MAX_GROUPS_PER_ACCOUNT", 3)
     aid = _account()
     for gid in range(1, 4):
         db.add_group(TID, vk_group_id=gid, name=f"G{gid}", account_id=aid)
@@ -23,7 +23,7 @@ def test_limit_blocks_new_group(monkeypatch):
 
 
 def test_limit_allows_update_of_existing(monkeypatch):
-    monkeypatch.setattr(db, "MAX_GROUPS_PER_USER", 1)
+    monkeypatch.setattr(db, "MAX_GROUPS_PER_ACCOUNT", 1)
     aid = _account()
     db.add_group(TID, vk_group_id=1, name="G1", account_id=aid)
     db.add_group(TID, vk_group_id=1, name="Новое имя", account_id=aid)  # upsert, не новая
@@ -31,7 +31,7 @@ def test_limit_allows_update_of_existing(monkeypatch):
 
 
 def test_limit_frees_after_delete(monkeypatch):
-    monkeypatch.setattr(db, "MAX_GROUPS_PER_USER", 1)
+    monkeypatch.setattr(db, "MAX_GROUPS_PER_ACCOUNT", 1)
     aid = _account()
     db.add_group(TID, vk_group_id=1, name="G1", account_id=aid)
     db.delete_group(db.get_groups(TID)[0]["id"])
@@ -40,4 +40,4 @@ def test_limit_frees_after_delete(monkeypatch):
 
 
 def test_default_limit_is_40():
-    assert db.MAX_GROUPS_PER_USER == 40
+    assert db.MAX_GROUPS_PER_ACCOUNT == 40

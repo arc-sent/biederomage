@@ -11,11 +11,14 @@ import asyncio
 import logging
 import os
 import random
+import threading
 import traceback as tb_module
+from collections import Counter
 from datetime import datetime, time as dtime, timedelta
 from time import monotonic
 
 import pytz
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 import banner
 import db
@@ -42,6 +45,10 @@ PUBLISH_WINDOW_START_HOUR = int(os.getenv("PUBLISH_WINDOW_START_HOUR", "9"))
 PUBLISH_WINDOW_END_HOUR = int(os.getenv("PUBLISH_WINDOW_END_HOUR", "22"))
 DAILY_PLAN_HOUR = int(os.getenv("DAILY_PLAN_HOUR", "0"))
 DAILY_PLAN_MINUTE = int(os.getenv("DAILY_PLAN_MINUTE", "5"))
+# Отчёт за день: после окна публикации, чтобы успели выйти и опоздавшие ролики.
+REPORT_HOUR = int(os.getenv("REPORT_HOUR", "23"))
+REPORT_MINUTE = int(os.getenv("REPORT_MINUTE", "0"))
+POST_RESULTS_DAYS = 30
 # Пока публикация на паузе (/stop), _publish_job не публикует, а переставляет
 # сам себя на повторную проверку через этот интервал — пост не теряется из очереди.
 PUBLISH_PAUSE_RECHECK_SECONDS = int(os.getenv("PUBLISH_PAUSE_RECHECK_SECONDS", "60"))
@@ -57,6 +64,12 @@ RESTORE_STAGGER_SECONDS = int(os.getenv("RESTORE_STAGGER_SECONDS", "90"))
 _dead_streak: dict[int, int] = {}
 # Автодопарсинг истории: держим запас невыложенных кандидатов на столько дневных
 # норм вперёд; если меньше — углубляемся в историю (не больше N проходов за раз).
+# Больше стольких роликов в сутки в одну группу не выходит ни у кого, включая админов.
+MAX_VIDEOS_PER_GROUP_DAY = int(os.getenv("MAX_VIDEOS_PER_GROUP_DAY", "3"))
+# «Микс» с повторами: через сколько дней ролик можно выложить в ДРУГОЙ группе.
+MIX_REPEAT_DAYS = int(os.getenv("MIX_REPEAT_DAYS", "30"))
+MIX_LOW_DAYS = 7   # роликов меньше чем на столько дней — предупредить в отчёте
+
 BACKLOG_DAYS = int(os.getenv("BACKLOG_DAYS", "3"))
 DEEPEN_MAX_PASSES = int(os.getenv("DEEPEN_MAX_PASSES", "3"))
 
@@ -89,9 +102,35 @@ def owner_active(telegram_id: int) -> bool:
     return sub is None or subscriptions.is_active(sub)
 
 
-def _group_in_limit(sub, telegram_id: int, group_id: int) -> bool:
-    """После перехода на меньший тариф работают первые max_groups групп, остальные ждут."""
-    return group_id in [g["id"] for g in db.get_groups(telegram_id)][:sub["max_groups"]]
+def account_limit(telegram_id: int) -> int | None:
+    """Сколько VK-аккаунтов можно подключить. None — без ограничения (админ)."""
+    if is_admin(telegram_id):
+        return None
+    sub = db.get_subscription(telegram_id)
+    return sub["accounts"] if sub else 1
+
+
+def day_limit(telegram_id: int) -> int:
+    """Роликов в день на одну группу по всем её правилам."""
+    sub = subscription_of(telegram_id)
+    return min(sub["videos_per_day"], MAX_VIDEOS_PER_GROUP_DAY) if sub else MAX_VIDEOS_PER_GROUP_DAY
+
+
+def group_in_limit(sub, telegram_id: int, group_id: int) -> bool:
+    """Работают первые оплаченные аккаунты и первые max_groups групп каждого, остальные ждут."""
+    paid = [a["id"] for a in db.get_accounts(telegram_id)][:sub["accounts"]]
+    group = db.get_group(group_id)
+    if not group or group["account_id"] not in paid:
+        return False
+    groups = db.get_groups(telegram_id, account_id=group["account_id"])
+    return group_id in [g["id"] for g in groups][:sub["max_groups"]]
+
+
+def group_day_full(telegram_id: int, group_id: int) -> bool:
+    """Сегодня в группу уже вышло столько, сколько можно."""
+    start = int(datetime.now(MOSCOW_TZ).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+    return db.count_group_posts_between(group_id, start, start + 86400,
+                                        scheduled=False) >= day_limit(telegram_id)
 
 
 # ─── Глобальная пауза публикации (/stop, /startBot) ───────────────────────────
@@ -363,9 +402,121 @@ def _schedule_post_job(job_queue, post_row, when: datetime | None = None) -> Non
     )
 
 
+def _used_ids(rule) -> set[str]:
+    """Ролики, которые правилу больше брать нельзя.
+
+    Обычное правило помнит только свои. «Микс» смотрит на всю историю пользователя: ролик
+    не выйдет второй раз ни в одной группе. С повторами — в другой группе и не раньше
+    чем через MIX_REPEAT_DAYS дней.
+    """
+    if rule["source_kind"] != "mix":
+        return db.get_published_ids(rule["id"]) | db.get_scheduled_ids(rule["id"])
+    uid = rule["telegram_id"]
+    queued = db.get_user_scheduled_ids(uid)
+    if not rule["allow_repost"]:
+        return queued | db.get_history_ids(uid)
+    since = int(datetime.now(MOSCOW_TZ).timestamp()) - MIX_REPEAT_DAYS * 86400
+    return (queued | db.get_history_ids(uid, since=since)
+            | db.get_history_ids(uid, vk_group_id=rule["vk_group_id"]))
+
+
+def _fetch(rule, exclude: set, limit: int | None, source=None) -> list[dict]:
+    from source_reader import fetch_candidates
+
+    source = source or rule
+    return fetch_candidates(
+        source["db_path"], username=source["username"],
+        min_duration=rule["min_duration"], max_duration=rule["max_duration"],
+        order_dir=rule["order_dir"], exclude_ids=exclude, limit=limit)
+
+
+def _pick_videos(rule, limit: int) -> list[dict]:
+    """До limit новых роликов для правила. SourceError — читать неоткуда."""
+    from source_reader import SourceError
+
+    exclude = _used_ids(rule) | db.get_unavailable_ids()
+    if rule["source_kind"] != "mix":
+        return [{**v, "source_id": rule["source_id"]} for v in _fetch(rule, exclude, limit)]
+
+    # «Микс»: случайный порядок источников, вчерашние для этой группы — в конец. По одному
+    # ролику с источника по кругу; пустой или недоступный источник уступает следующему.
+    yesterday = datetime.now(MOSCOW_TZ).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=1)
+    recent = db.get_recent_source_ids(rule["telegram_id"], rule["vk_group_id"],
+                                      int(yesterday.timestamp()))
+    sources = list(db.get_mix_sources(rule["source_id"]))
+    random.shuffle(sources)
+    sources.sort(key=lambda s: s["id"] in recent)
+    total, failed, picked = len(sources), [], []
+    while sources and len(picked) < limit:
+        for source in list(sources):
+            if len(picked) >= limit:
+                break
+            try:
+                found = _fetch(rule, exclude, 1, source)
+            except SourceError as exc:
+                logger.warning("Микс %s: источник %s недоступен: %s", rule["source_id"], source["id"], exc)
+                failed.append(exc)
+                found = []
+            if not found:
+                sources.remove(source)
+                continue
+            exclude.add(found[0]["tt_video_id"])
+            picked.append({**found[0], "source_id": source["id"]})
+    if failed and len(failed) == total:
+        raise failed[0]
+    return picked
+
+
+def available_count(rule) -> int:
+    """Сколько новых роликов осталось правилу; у «Микса» — свежих, без учёта повторов."""
+    if rule["source_kind"] != "mix":
+        return len(_fetch(rule, _used_ids(rule), None))
+    from source_reader import SourceError
+
+    exclude, ids = _used_ids({**dict(rule), "allow_repost": 0}), set()
+    for source in db.get_mix_sources(rule["source_id"]):
+        try:
+            ids |= {v["tt_video_id"] for v in _fetch(rule, exclude, None, source)}
+        except SourceError:
+            continue   # источник ещё не собран — у остальных ролики есть
+    return len(ids)
+
+
+def mix_stock(rules) -> tuple[int, int | None]:
+    """(свежих роликов, на сколько дней хватит) по правилам одного микса."""
+    fresh = available_count(rules[0])
+    cap = day_limit(rules[0]["telegram_id"])
+    per_day = sum(min(r["videos_per_day"], cap) for r in rules if r["enabled"])
+    return fresh, fresh // per_day if per_day else None
+
+
+def _add_post(job_queue, rule, video: dict, publish_at: int) -> int | None:
+    """Поставить ролик в очередь. None — он там уже есть (гонка/второй экземпляр)."""
+    post_id = db.add_scheduled_post(
+        telegram_id=rule["telegram_id"], rule_id=rule["id"],
+        tt_video_id=video["tt_video_id"], url=video["url"], title=video["title"],
+        description=rule["description"], vk_group_id=rule["vk_group_id"],
+        vk_group_name=rule["group_name"], publish_at=publish_at,
+        account_id=rule["account_id"], source_id=video["source_id"],
+    )
+    if post_id is not None:
+        _schedule_post_job(job_queue, {"id": post_id, "publish_at": publish_at})
+    return post_id
+
+
+# План раскладывают и джобы (в потоке), и кнопки. Без общего замка две группы микса взяли бы
+# один ролик, а два правила одной группы — превысили бы дневной лимит.
+_plan_lock = threading.RLock()
+
+
 def plan_rule(job_queue, rule) -> int:
     """Разложить план по одному правилу. Вернуть кол-во поставленных публикаций."""
-    from source_reader import fetch_candidates, SourceError
+    with _plan_lock:
+        return _plan_rule(job_queue, rule)
+
+
+def _plan_rule(job_queue, rule) -> int:
+    from source_reader import SourceError
 
     rule_id = rule["id"]
     now = datetime.now(MOSCOW_TZ)
@@ -377,17 +528,15 @@ def plan_rule(job_queue, rule) -> int:
     start_ts, end_ts = int(day_start.timestamp()), int(day_end.timestamp())
     already = (db.count_scheduled_between(rule_id, start_ts, end_ts)
                + db.count_published_between(rule_id, start_ts, end_ts))
-    per_day = rule["videos_per_day"]
     sub = subscription_of(rule["telegram_id"])
-    if sub:
-        if not subscriptions.is_active(sub) or not _group_in_limit(
-                sub, rule["telegram_id"], rule["group_id"]):
-            return 0
-        per_day = min(per_day, sub["videos_per_day"])
-    remaining = per_day - already
-    if sub:   # тариф ограничивает группу целиком, а правил на неё может быть несколько
-        remaining = min(remaining, sub["videos_per_day"]
-                        - db.count_group_posts_between(rule["group_id"], start_ts, end_ts))
+    if sub and (not subscriptions.is_active(sub) or not group_in_limit(
+            sub, rule["telegram_id"], rule["group_id"])):
+        return 0
+    # Лимит — на группу целиком, а правил на неё может быть несколько.
+    limit = day_limit(rule["telegram_id"])
+    per_day = min(rule["videos_per_day"], limit)
+    remaining = min(per_day - already,
+                    limit - db.count_group_posts_between(rule["group_id"], start_ts, end_ts))
     if remaining <= 0:
         return 0
 
@@ -398,73 +547,24 @@ def plan_rule(job_queue, rule) -> int:
     if not times:
         return 0
 
-    # Исключаем уже опубликованные И уже стоящие в очереди — чтобы не задвоить.
-    unavailable = db.get_unavailable_ids()
-    exclude = db.get_published_ids(rule_id) | db.get_scheduled_ids(rule_id) | unavailable
-
     try:
-        candidates = fetch_candidates(
-            rule["db_path"],
-            username=rule["username"],
-            min_duration=rule["min_duration"],
-            max_duration=rule["max_duration"],
-            order_dir=rule["order_dir"],
-            exclude_ids=exclude,
-            limit=remaining,
-        )
+        candidates = _pick_videos(rule, remaining)
+        if not candidates and rule["allow_repost"] and rule["source_kind"] != "mix":
+            # Источник исчерпан + включена перезаливка: сбрасываем историю и начинаем круг
+            # заново. Стоящее в очереди остаётся исключённым — не дублируем.
+            db.clear_published(rule_id)
+            logger.info("Правило %s (%s → %s): источник исчерпан, сброс для перезаливки",
+                        rule_id, rule["source_name"], rule["group_name"])
+            candidates = _pick_videos(rule, remaining)
     except SourceError as e:
         logger.warning("Правило %s: источник недоступен: %s", rule_id, e)
         _record_error(rule["telegram_id"], e, stage="чтение источника",
                       vk_group_id=rule["vk_group_id"], vk_group_name=rule["group_name"])
         return 0
 
-    if not candidates:
-        if not rule["allow_repost"]:
-            return 0
-        # Источник исчерпан + включена перезаливка: сбрасываем историю и начинаем круг заново.
-        # scheduled_ids оставляем — не дублируем то, что уже стоит в очереди.
-        db.clear_published(rule_id)
-        logger.info("Правило %s (%s → %s): источник исчерпан, сброс для перезаливки",
-                    rule_id, rule["source_name"], rule["group_name"])
-        try:
-            candidates = fetch_candidates(
-                rule["db_path"],
-                username=rule["username"],
-                min_duration=rule["min_duration"],
-                max_duration=rule["max_duration"],
-                order_dir=rule["order_dir"],
-                exclude_ids=db.get_scheduled_ids(rule_id) | unavailable,
-                limit=remaining,
-            )
-        except SourceError as e:
-            logger.warning("Правило %s: источник недоступен (перезаливка): %s", rule_id, e)
-            _record_error(rule["telegram_id"], e, stage="чтение источника (перезаливка)",
-                          vk_group_id=rule["vk_group_id"], vk_group_name=rule["group_name"])
-            return 0
-        if not candidates:
-            return 0
-
-    times = times[:len(candidates)]
-
-    scheduled = 0
-    for video, publish_time in zip(candidates, times):
-        publish_at = int(publish_time.timestamp())
-        post_id = db.add_scheduled_post(
-            telegram_id=rule["telegram_id"],
-            rule_id=rule_id,
-            tt_video_id=video["tt_video_id"],
-            url=video["url"],
-            title=video["title"],
-            description=rule["description"],
-            vk_group_id=rule["vk_group_id"],
-            vk_group_name=rule["group_name"],
-            publish_at=publish_at,
-            account_id=rule["account_id"],
-        )
-        if post_id is None:
-            continue  # видео уже в очереди (гонка/второй экземпляр) — не задваиваем
-        _schedule_post_job(job_queue, {"id": post_id, "publish_at": publish_at})
-        scheduled += 1
+    scheduled = sum(
+        _add_post(job_queue, rule, video, int(when.timestamp())) is not None
+        for video, when in zip(candidates, times))
     logger.info("Правило %s (%s → %s): запланировано %s видео",
                 rule_id, rule["source_name"], rule["group_name"], scheduled)
     return scheduled
@@ -473,7 +573,7 @@ def plan_rule(job_queue, rule) -> int:
 def schedule_test_now(job_queue, rule_id: int) -> tuple[bool, str]:
     """Поставить ОДНО новое видео правила на публикацию прямо сейчас (тест).
 
-    Игнорирует дневную квоту (это ручная проверка настроек), но соблюдает дедуп.
+    Идёт вне очереди, но в счёт дневного лимита группы: лишний плановый ролик снимет _publish_job.
     """
     from source_reader import SourceError
 
@@ -486,13 +586,10 @@ def schedule_test_now(job_queue, rule_id: int) -> tuple[bool, str]:
     if sub:
         if not subscriptions.is_active(sub):
             return False, "Подписка закончилась."
-        if not _group_in_limit(sub, rule["telegram_id"], rule["group_id"]):
+        if not group_in_limit(sub, rule["telegram_id"], rule["group_id"]):
             return False, "Эта группа не входит в лимит тарифа."
-        day = datetime.now(MOSCOW_TZ).replace(hour=0, minute=0, second=0, microsecond=0)
-        start = int(day.timestamp())
-        if db.count_group_posts_between(rule["group_id"], start, start + 86400,
-                                        scheduled=False) >= sub["videos_per_day"]:
-            return False, "Дневной лимит тарифа для этой группы исчерпан."
+    if group_day_full(rule["telegram_id"], rule["group_id"]):
+        return False, "Сегодня в эту группу уже вышло максимум роликов."
 
     try:
         publish_at = int(datetime.now(MOSCOW_TZ).timestamp()) + 5
@@ -509,28 +606,11 @@ def schedule_test_now(job_queue, rule_id: int) -> tuple[bool, str]:
 
 
 def _schedule_next_video(job_queue, rule, publish_at: int):
-    from source_reader import fetch_candidates
-
-    rule_id = rule["id"]
-    exclude = db.get_published_ids(rule_id) | db.get_scheduled_ids(rule_id) | db.get_unavailable_ids()
-    candidates = fetch_candidates(
-        rule["db_path"], username=rule["username"],
-        min_duration=rule["min_duration"], max_duration=rule["max_duration"],
-        order_dir=rule["order_dir"], exclude_ids=exclude, limit=1,
-    )
-    if not candidates:
-        return None, None
-    video = candidates[0]
-    post_id = db.add_scheduled_post(
-        telegram_id=rule["telegram_id"], rule_id=rule_id,
-        tt_video_id=video["tt_video_id"], url=video["url"], title=video["title"],
-        description=rule["description"], vk_group_id=rule["vk_group_id"],
-        vk_group_name=rule["group_name"], publish_at=publish_at,
-        account_id=rule["account_id"],
-    )
-    if post_id is not None:
-        _schedule_post_job(job_queue, {"id": post_id, "publish_at": publish_at})
-    return video, post_id
+    with _plan_lock:
+        videos = _pick_videos(rule, 1)
+        if not videos:
+            return None, None
+        return videos[0], _add_post(job_queue, rule, videos[0], publish_at)
 
 
 def schedule_replacement(job_queue, rule_id: int) -> str | None:
@@ -626,20 +706,28 @@ def _min_remaining(src_rules, cap: int) -> int:
     published, ни в очередь (с учётом фильтров правила), и берёт минимум —
     «слабое звено». cap ограничивает подсчёт: выше порога точное число не важно.
     """
-    from source_reader import fetch_candidates
-
     worst = cap
     for r in src_rules:
-        exclude = db.get_published_ids(r["id"]) | db.get_scheduled_ids(r["id"])
-        cands = fetch_candidates(
-            r["db_path"], username=r["username"],
-            min_duration=r["min_duration"], max_duration=r["max_duration"],
-            order_dir=r["order_dir"], exclude_ids=exclude, limit=cap,
-        )
-        worst = min(worst, len(cands))
+        worst = min(worst, len(_fetch(r, _used_ids(r), cap)))
         if worst == 0:
             break
     return worst
+
+
+def _rules_by_source(rules) -> dict[int, list]:
+    """Включённые правила по настоящим источникам. Норма микса делится на его источники."""
+    result: dict[int, list] = {}
+    mixes: dict[int, list] = {}
+    for r in rules:
+        (mixes if r["source_kind"] == "mix" else result).setdefault(r["source_id"], []).append(r)
+    for mix_id, mix_rules in mixes.items():
+        sources = db.get_mix_sources(mix_id)
+        per_day = sum(r["videos_per_day"] for r in mix_rules)
+        for source in sources:
+            result.setdefault(source["id"], []).append({
+                **dict(mix_rules[0]), "videos_per_day": -(-per_day // len(sources)),
+                "db_path": source["db_path"], "username": source["username"]})
+    return result
 
 
 async def ensure_backlog(context_or_app) -> int:
@@ -657,10 +745,7 @@ async def ensure_backlog(context_or_app) -> int:
     account_sources = [s for s in db.get_account_sources() if owner_active(s["telegram_id"])]
     if not account_sources:
         return 0
-    rules = db.get_enabled_rules()
-    rules_by_source: dict[int, list] = {}
-    for r in rules:
-        rules_by_source.setdefault(r["source_id"], []).append(r)
+    rules_by_source = _rules_by_source(db.get_enabled_rules())
 
     loop = asyncio.get_running_loop()
     deepened = 0
@@ -723,6 +808,17 @@ async def daily_plan_job(context) -> None:
         logger.info("Ежедневный план: поставлено публикаций: %s", total)
 
 
+async def _notify_post(context, telegram_id: int, text: str) -> None:
+    """Сообщение о судьбе одного ролика — если пользователь их не выключил."""
+    try:
+        if not db.get_notify(telegram_id)[0]:
+            return
+        await context.bot.send_message(telegram_id, text, reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("🔕 Не присылать о каждом ролике", callback_data="ntf_off")]]))
+    except Exception:
+        logger.info("Уведомление о публикации не доставлено: %s", telegram_id)
+
+
 async def _publish_job(context) -> None:
     """Публикация одного запланированного видео в момент слота."""
     post_id = context.job.data["scheduled_post_id"]
@@ -762,6 +858,12 @@ async def _publish_job(context) -> None:
                     rule_id, post["tt_video_id"])
         db.delete_scheduled_post(post_id)
         return
+    # Последний рубеж дневного лимита: тест сверх плана, ролики, задержавшиеся со вчера.
+    rule = db.get_rule(rule_id)
+    if rule and group_day_full(telegram_id, rule["group_id"]):
+        db.delete_scheduled_post(post_id)
+        logger.info("Пост %s снят: дневной лимит группы уже вышел", post_id)
+        return
     group_name = post["vk_group_name"]
     vk_group_id = post["vk_group_id"]
     platform = detect_platform(url)
@@ -794,20 +896,18 @@ async def _publish_job(context) -> None:
         await _publish_to_vk(account_id, vk_token, vk_group_id, file_path,
                              title, sent_description)
 
-        db.mark_published(rule_id, post["tt_video_id"])
+        db.mark_published(rule_id, post["tt_video_id"], post["source_id"])
         _dead_streak.pop(rule_id, None)
         db.delete_scheduled_post(post_id)
+        db.add_post_result(telegram_id, group_name, True)
         # Диагностика описания: показываем владельцу, что реально ушло в VK как
         # описание для КАЖДОГО ролика (чтобы отличить потерю на нашей стороне от
         # того, что VK не показал текст). Можно убрать после разбора.
         desc_note = f"📝 {sent_description[:60]}" if sent_description else "📝 (пусто)"
-        try:
-            text = f"✅ Опубликовано в «{group_name}»: {url}\n{desc_note}"
-            if proc_note and ("⚠️" not in proc_note or is_admin(telegram_id)):
-                text += f"\n{proc_note}"
-            await context.bot.send_message(telegram_id, text)
-        except Exception:
-            pass
+        text = f"✅ Опубликовано в «{group_name}»: {url}\n{desc_note}"
+        if proc_note and ("⚠️" not in proc_note or is_admin(telegram_id)):
+            text += f"\n{proc_note}"
+        await _notify_post(context, telegram_id, text)
         logger.info("Опубликовано rule=%s video=%s в «%s»", rule_id, post["tt_video_id"], group_name)
 
     except Exception as exc:
@@ -821,6 +921,11 @@ async def _publish_job(context) -> None:
         if reason:
             db.mark_unavailable(post["tt_video_id"], reason, ttl_seconds=retry_days * 86400)
         db.delete_scheduled_post(post_id)
+        # Единственное, что пользователь может починить сам.
+        bad_token = isinstance(exc, VKError) and (exc.code == 5 or not account_id or not vk_token)
+        code = exc.code if isinstance(exc, VKError) else None
+        db.add_post_result(telegram_id, group_name, False, BAD_TOKEN_REASON if bad_token
+                           else reason or (f"VK, код {code}" if code else stage))
         skip_note = ""
         if reason:
             skip_note = f"\n⏭ Ролик недоступен — отложил его на {retry_days} дн."
@@ -833,24 +938,86 @@ async def _publish_job(context) -> None:
                                   f"выложу следующий: {replacement}")
             elif streak == MAX_REPLACEMENTS_IN_ROW + 1:
                 skip_note += "\n🛑 Замены остановил. Следующие ролики выйдут по расписанию."
-        try:
-            if is_admin(telegram_id):
-                text = (f"❌ Не удалось опубликовать в «{group_name}»:\n{db.sanitize(str(exc))}\n\n"
-                        f"🔗 {url}\nℹ️ Подробности — в /errors{skip_note}")
-            else:
-                text = f"⚠️ Ролик не вышел в «{group_name}»."
-                if isinstance(exc, VKError) and (exc.code == 5 or not account_id or not vk_token):
-                    # Единственное, что пользователь может починить сам.
-                    text += "\nПроверь токен VK-аккаунта: «🔑 Аккаунт» → сменить токен."
-            await context.bot.send_message(telegram_id, text)
-        except Exception:
-            pass
+        if is_admin(telegram_id):
+            text = (f"❌ Не удалось опубликовать в «{group_name}»:\n{db.sanitize(str(exc))}\n\n"
+                    f"🔗 {url}\nℹ️ Подробности — в /errors{skip_note}")
+        else:
+            text = f"⚠️ Ролик не вышел в «{group_name}»."
+            if bad_token:
+                text += f"\n{BAD_TOKEN_HINT}"
+        await _notify_post(context, telegram_id, text)
     finally:
         if file_path and os.path.exists(file_path):
             try:
                 os.remove(file_path)
             except OSError:
                 pass
+
+
+# ─── Отчёт за день ────────────────────────────────────────────────────────────
+
+BAD_TOKEN_REASON = "токен VK"
+BAD_TOKEN_HINT = "Проверь токен VK-аккаунта: «🔑 Аккаунт» → сменить токен."
+
+
+def build_daily_report(telegram_id: int, now: datetime | None = None) -> str:
+    """Итог последних 24 часов: от отчёта до отчёта, ночные ролики не теряются.
+
+    Причины сбоев — только админам; остальным — группы и совет про токен.
+    """
+    now = now or datetime.now(MOSCOW_TZ)
+    end = int(now.timestamp()) + 1
+    rows = db.get_post_results(telegram_id, end - 86400, end)
+    failed = [r for r in rows if not r["ok"]]
+    ok = len(rows) - len(failed)
+    lines = [f"📊 Отчёт за сутки на {now:%d.%m %H:%M} МСК", ""]
+    if rows:
+        lines += [f"✅ Вышло: {ok} из {len(rows)} ({_percent(ok, len(rows))}%)",
+                  f"❌ Не вышло: {len(failed)} ({100 - _percent(ok, len(rows))}%)"]
+    else:
+        lines.append("Публикаций не было.")
+    if is_publishing_paused():
+        lines.append("⏸ Публикация сейчас остановлена администратором.")
+
+    def top(title, counter):
+        items = counter.most_common(10)
+        lines.extend(["", title] + [f"• {name} — {n}" for name, n in items])
+        if len(counter) > len(items):
+            lines.append(f"…и ещё {len(counter) - len(items)}")
+
+    if failed:
+        top("Где не вышло:", Counter(r["vk_group_name"] or "—" for r in failed))
+        if is_admin(telegram_id):
+            top("Причины:", Counter(r["reason"] or "прочее" for r in failed))
+        if any(r["reason"] == BAD_TOKEN_REASON for r in failed):
+            lines += ["", f"⚠️ {BAD_TOKEN_HINT}"]
+    for mix in db.get_mixes(telegram_id):
+        rules = [r for r in db.get_rules(telegram_id) if r["source_id"] == mix["id"] and r["enabled"]]
+        if rules and not all(r["allow_repost"] for r in rules):
+            fresh, days = mix_stock(rules)
+            if days < MIX_LOW_DAYS:
+                lines += ["", f"⚠️ {mix['name']}: новых роликов {fresh}, хватит примерно на {days} дн. "
+                              "Добавь в микс источники или включи повторы."]
+    return "\n".join(lines)
+
+
+def _percent(part: int, total: int) -> int:
+    """Целый процент; 100 — только когда вышло всё, 0 — только когда ничего."""
+    if part in (0, total):
+        return 100 if part else 0
+    return min(99, max(1, round(part * 100 / total)))
+
+
+async def daily_report_job(context) -> None:
+    """Вечером: отчёт всем, у кого он включён и есть что публиковать."""
+    now = datetime.now(MOSCOW_TZ)
+    for uid in sorted({r["telegram_id"] for r in db.get_enabled_rules()}):
+        try:
+            if db.get_notify(uid)[1] and owner_active(uid):
+                await context.bot.send_message(uid, build_daily_report(uid, now))
+        except Exception:
+            logger.info("Отчёт за день не доставлен: %s", uid)
+    db.cleanup_post_results(POST_RESULTS_DAYS)
 
 
 # ─── Регистрация и восстановление ─────────────────────────────────────────────
@@ -1022,3 +1189,6 @@ def register_jobs(app) -> None:
     )
     app.job_queue.run_daily(subscription_reminder_job, time=dtime(hour=12, tzinfo=MOSCOW_TZ),
                             name="subscription_reminder")
+    app.job_queue.run_daily(
+        daily_report_job, time=dtime(hour=REPORT_HOUR, minute=REPORT_MINUTE, tzinfo=MOSCOW_TZ),
+        name="daily_report")

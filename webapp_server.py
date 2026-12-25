@@ -20,6 +20,7 @@ from aiohttp import web
 
 import db
 import metrics
+import referrals
 import scheduler
 import subscriptions
 
@@ -123,6 +124,8 @@ def _status(uid: int, plan: str | None, expires_at: int | None, listed: set, eve
 
 def _user_row(r, listed: set, everyone: bool) -> dict:
     uid = r["telegram_id"]
+    limited = bool(r["plan"]) and not scheduler.is_admin(uid)
+    limit = min(r["max_groups"], db.MAX_GROUPS_PER_ACCOUNT) if limited else db.MAX_GROUPS_PER_ACCOUNT
     return {
         "id": uid, "name": r["name"], "username": r["username"],
         "first_seen": r["first_seen"], "last_seen": r["last_seen"],
@@ -130,8 +133,8 @@ def _user_row(r, listed: set, everyone: bool) -> dict:
         "plan": r["plan"], "plan_title": subscriptions.plan_title(r["plan"]) if r["plan"] else None,
         "expires_at": r["expires_at"], "videos_per_day": r["videos_per_day"],
         "groups": r["groups"], "rules": r["rules"], "posts": r["posts"], "errors": r["errors"],
-        "max_groups": db.MAX_GROUPS_PER_USER if not r["plan"] or scheduler.is_admin(uid)
-        else min(r["max_groups"], db.MAX_GROUPS_PER_USER),
+        "accounts": r["accounts"] or 1, "vk_accounts": r["vk_accounts"],
+        "max_groups": limit * (r["accounts"] if limited else max(r["vk_accounts"], 1)),
     }
 
 
@@ -155,10 +158,12 @@ def _details(uid: int, access) -> dict | None:
     report = metrics.report_data(now, uid)
     known = {r["gid"]: r for r in report["rows"]}
     groups = []
-    for i, g in enumerate(db.get_groups(uid)):
+    sub = scheduler.subscription_of(uid)
+    for g in db.get_groups(uid):
         m = known.get(abs(g["vk_group_id"]))
         groups.append({
-            "name": g["name"], "vk_id": abs(g["vk_group_id"]), "over_limit": i >= user["max_groups"],
+            "name": g["name"], "vk_id": abs(g["vk_group_id"]),
+            "over_limit": bool(sub) and not scheduler.group_in_limit(sub, uid, g["id"]),
             "members": m["members"] if m else None,
             "growth": m["deltas"][7][0] if m else None,
             "posts": db.count_published_to_vk_group(g["vk_group_id"], now - 7 * DAY, now + 1, uid),
@@ -168,6 +173,8 @@ def _details(uid: int, access) -> dict | None:
                for s in db.get_sources(uid)]
     return {**user, "days": [{"day": d, "posts": n} for d, n in per_day.items()],
             "group_list": groups, "source_list": sources,
+            "payments": [{"id": p["id"], "at": p["created_at"], "amount": p["amount"],
+                          "cancelled": bool(p["cancelled"])} for p in referrals.get_payments(uid)],
             "error_reasons": metrics.error_series(7, now, uid)["reasons"]}
 
 
@@ -181,8 +188,9 @@ async def _users(request):
     return web.json_response({
         "users": await _run(_overview, request.app["access"]),
         "plans": [{"code": code, "title": p.title, "max_groups": p.max_groups,
-                   "videos_per_day": p.videos_per_day} for code, p in subscriptions.PLANS.items()],
-        "max_days": subscriptions.MAX_DAYS, "warn_days": subscriptions.WARN_DAYS,
+                   "videos_per_day": p.videos_per_day, "price": p.price} for code, p in subscriptions.PLANS.items()],
+        "max_days": subscriptions.MAX_DAYS, "max_accounts": subscriptions.MAX_ACCOUNTS,
+        "warn_days": subscriptions.WARN_DAYS,
     })
 
 
@@ -191,24 +199,43 @@ async def _user(request):
     return web.json_response(data) if data else _error("Пользователь не найден.", 404)
 
 
-async def grant_and_notify(tg_app, uid: int, plan: str, days: int, admin_id: int):
+async def grant_and_notify(tg_app, uid: int, plan: str, days: int, admin_id: int,
+                           accounts: int | None = None, amount: int = 0):
     """Общая выдача для панели и /grant: запись, план публикаций, сообщение пользователю.
 
+    amount — сколько рублей получено (0 — ничего): с них начисляется бонус пригласившему.
     Возвращает (подписка, доставлено ли сообщение)."""
-    result = subscriptions.grant(uid, plan, days, admin_id)
+    referrals.check_amount(amount)
+    result = subscriptions.grant(uid, plan, days, admin_id, accounts)
     sub = result["sub"]
-    logger.info("Подписка: %s → %s, %s дн (админ %s)", uid, plan, days, admin_id)
+    logger.info("Подписка: %s → %s, %s дн, аккаунтов %s (админ %s)",
+                uid, plan, days, sub["accounts"], admin_id)
     until = f"{datetime.fromtimestamp(sub['expires_at'], metrics.MOSCOW_TZ):%d.%m.%Y}"
     notified = await _notify(
         tg_app, uid,
         f"🎫 Подписка «{subscriptions.plan_title(plan)}» действует до {until}.\n"
-        f"Групп: до {sub['max_groups']}, роликов в день на группу: до {sub['videos_per_day']}.\n\n"
+        f"VK-аккаунтов: {sub['accounts']}, групп на каждом: до {sub['max_groups']}, "
+        f"роликов в день на группу: до {scheduler.day_limit(uid)}.\n\n"
         "Нажми /start, чтобы открыть меню.")
+    if amount:
+        await record_payment(tg_app, uid, amount)
     try:
         await scheduler.plan_user(tg_app.job_queue, uid, reset=result["shrunk"])
     except Exception:
         logger.exception("План после выдачи подписки не разложен: %s", uid)
     return sub, notified
+
+
+async def record_payment(tg_app, uid: int, amount: int) -> dict:
+    """Записать полученные деньги и сообщить пригласившему о бонусе (кто оплатил — не говорим)."""
+    payment = referrals.record_payment(uid, amount)
+    logger.info("Оплата №%s: %s, %s ₽", payment["id"], uid, amount)
+    if payment["cash"]:
+        await _notify(tg_app, payment["referrer"],
+                      f"🤝 Твой друг оплатил подписку: тебе +{payment['cash']} ₽ деньгами или "
+                      f"{payment['credit']} ₽ на свою подписку. Забрать можно через "
+                      f"{referrals.HOLD_DAYS} дн.: /ref")
+    return payment
 
 
 async def _notify(tg_app, uid: int, text: str) -> bool:
@@ -222,8 +249,21 @@ async def _notify(tg_app, uid: int, text: str) -> bool:
 async def _grant(request):
     uid, data = _user_id(request), await _body(request)
     _, notified = await grant_and_notify(request.app["tg_app"], uid, str(data.get("plan")),
-                                         data.get("days"), request["admin_id"])
+                                         data.get("days"), request["admin_id"], data.get("accounts"),
+                                         data.get("amount", 0))
     return web.json_response({"ok": True, "notified": notified})
+
+
+async def _quote(request):
+    """Сколько взять по тарифу — подсказка в окне выдачи."""
+    query = request.query
+    try:
+        days, accounts = int(query["days"]), int(query["accounts"])
+    except (KeyError, ValueError):
+        raise subscriptions.SubscriptionError("Неверный запрос.") from None
+    if not (0 <= days <= subscriptions.MAX_DAYS and 1 <= accounts <= subscriptions.MAX_ACCOUNTS):
+        raise subscriptions.SubscriptionError("Неверный запрос.")
+    return web.json_response(referrals.quote(_user_id(request), query.get("plan", ""), days, accounts))
 
 
 async def _revoke(request):
@@ -252,7 +292,7 @@ async def _report(request):
     lines = [f"📊 Отчёт: {user['name'] or uid} (id {uid})"]
     if user["plan"] and user["status"] != "admin":
         until = f"{datetime.fromtimestamp(user['expires_at'], metrics.MOSCOW_TZ):%d.%m.%Y}"
-        lines.append(f"🎫 {user['plan_title']} · до {until}"
+        lines.append(f"🎫 {user['plan_title']} · аккаунтов {user['accounts']} · до {until}"
                      + (" · закончилась" if user["status"] == "expired" else ""))
     lines += [f"👥 Групп: {user['groups']} из {user['max_groups']} · активных правил: {user['rules']}",
               f"✅ Роликов за 7 дн: {user['posts']} · за 30 дн: {month}",
@@ -285,6 +325,7 @@ def make_app(tg_app, token: str, access) -> web.Application:
         web.get("/style.css", _static("style.css")),
         web.get("/api/users", _users),
         web.get(r"/api/users/{id:\d{1,15}}", _user),
+        web.get(r"/api/users/{id:\d{1,15}}/quote", _quote),
         web.post(r"/api/users/{id:\d{1,15}}/subscription", _grant),
         web.delete(r"/api/users/{id:\d{1,15}}/subscription", _revoke),
         web.post(r"/api/users/{id:\d{1,15}}/report", _report),

@@ -67,8 +67,8 @@ OWNED = {
     "account": ["acc_switch_", "acc_rename_", "acc_token_", "acc_del_"],
     "group": ["g_del_", "g_rename_", "rule_grp_"],
     "source": ["src_del_", "src_refresh_", "src_start_", "rule_src_"],
-    "template": ["t_del_", "t_edit_", "rule_tpl_"],
-    "rule": ["rule_open_", "rule_toggle_", "rule_order_", "rule_repost_", "rule_now_", "rule_del_",
+    "template": ["t_del_", "t_edit_", "rule_tpl_", "blk_tpl_"],
+    "rule": ["blk_t_", "blk_from_", "rule_open_", "rule_toggle_", "rule_order_", "rule_repost_", "rule_now_", "rule_del_",
              "rule_nday_", "rule_slots_", "rule_desc_", "rule_dur_", "rule_btitle_", "rule_bhint_",
              "rule_bbtn_"] + [f"bn_{a}_" for a in ("open", "toggle", "pos", "when", "color", "size",
                                                    "click", "prev", "refresh")],
@@ -91,7 +91,11 @@ def test_every_id_button_is_covered_by_owner_check():
     prefixes = set(re.findall(r'callback_data=f"(\w+_)\{', src))
     # Не id записей: страницы, периоды, режимы. err_ — только админам (test_errors.py).
     free = {p for p in prefixes
-            if re.match(r"^(?:err_|proc_|met_|stats_|acc_page_|g_page_|t_pg_)", p)}
+            if re.match(r"^(?:err_|proc_|met_|stats_|acc_page_|g_page_|t_pg_|blk_ok_)", p)}
+    # mix_* проверяются отдельно: test_mix.py::test_stranger_cannot_press_mix_buttons
+    free |= {p for p in prefixes if p.startswith("mix_")}
+    # ref_paid_/ref_rej_ — только владельцу бота: test_referrals.py
+    free |= {p for p in prefixes if p.startswith("ref_")}
     known = {p for ps in OWNED.values() for p in ps}
     assert prefixes - free <= known, prefixes - free - known
 
@@ -102,7 +106,7 @@ def test_malformed_or_missing_id_is_rejected(ids, data):
     assert not bot._owns_callback_target(OWNER, data)
 
 
-@pytest.mark.parametrize("data", ["rule_list", "rule_add", "rule_page_1", "rule_spg_1", "rule_gpg_1",
+@pytest.mark.parametrize("data", ["rule_list", "rule_add", "rule_one", "mix_new", "acc_ask", "rule_page_1", "rule_spg_1", "rule_gpg_1",
                                   "rule_desc_manual", "rule_desc_clear", "acc_add", "src_page_2",
                                   "src_type_youtube", "g_confirmname", "noop"])
 def test_buttons_without_record_pass(ids, data):

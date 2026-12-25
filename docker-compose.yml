@@ -45,7 +45,18 @@ services:
       - ERROR_RETENTION_DAYS=${ERROR_RETENTION_DAYS:-5}
       - ERROR_CLEANUP_INTERVAL_DAYS=${ERROR_CLEANUP_INTERVAL_DAYS:-5}
       # Сколько VK-групп может завести один пользователь.
-      - MAX_GROUPS_PER_USER=${MAX_GROUPS_PER_USER:-40}
+      - MAX_GROUPS_PER_ACCOUNT=${MAX_GROUPS_PER_ACCOUNT:-40}
+      - MAX_VIDEOS_PER_GROUP_DAY=${MAX_VIDEOS_PER_GROUP_DAY:-3}
+      - MIX_REPEAT_DAYS=${MIX_REPEAT_DAYS:-30}
+      # Рефералка: проценты деньгами / на свою подписку, скидка другу, минимум вывода (₽), задержка (дни).
+      - REF_PERCENT=${REF_PERCENT:-15}
+      - REF_CREDIT_PERCENT=${REF_CREDIT_PERCENT:-20}
+      - REF_DISCOUNT_PERCENT=${REF_DISCOUNT_PERCENT:-15}
+      - REF_MIN_PAYOUT=${REF_MIN_PAYOUT:-1000}
+      - REF_HOLD_DAYS=${REF_HOLD_DAYS:-7}
+      # Отчёт за день каждому пользователю (МСК).
+      - REPORT_HOUR=${REPORT_HOUR:-23}
+      - REPORT_MINUTE=${REPORT_MINUTE:-0}
       # Ежедневный снимок подписчиков всех групп для /metrics (МСК).
       - METRICS_HOUR=${METRICS_HOUR:-23}
       - METRICS_MINUTE=${METRICS_MINUTE:-50}

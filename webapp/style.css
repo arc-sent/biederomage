@@ -73,6 +73,7 @@ button:disabled { opacity: .5; cursor: default; }
   margin-top: 8px; border-radius: 12px; border: 1.5px solid var(--line); }
 .plan[aria-pressed=true] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent); }
 .days { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.days.pay { margin-bottom: 16px; }
 .days .chip { background: var(--fill); }
 .days .chip[aria-pressed=true] { background: var(--accent); }
 .field { width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: transparent; }

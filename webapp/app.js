@@ -7,7 +7,7 @@ let tg = null;
 const app = document.getElementById("app");
 const sheet = document.getElementById("sheet");
 const DAY = 86400;
-const state = { users: [], plans: [], maxDays: 366, warnDays: 3, filter: "all", query: "", open: null, scroll: 0 };
+const state = { users: [], plans: [], maxDays: 366, maxAccounts: 20, warnDays: 3, filter: "all", query: "", open: null, scroll: 0 };
 
 function el(tag, props, ...kids) {
   const node = document.createElement(tag);
@@ -88,7 +88,7 @@ function userCard(u) {
       el("div", { class: "ava", "aria-hidden": "true" }, [...nameOf(u).replace("@", "")][0].toUpperCase()),
       el("div", { class: "grow" },
         el("b", { class: "cut" }, nameOf(u)),
-        el("div", { class: "muted cut" }, (u.plan_title && u.status !== "admin" ? u.plan_title + " · " : "") + handle(u))),
+        el("div", { class: "muted cut" }, (u.plan_title && u.status !== "admin" ? u.plan_title + (u.accounts > 1 ? " ×" + u.accounts : "") + " · " : "") + handle(u))),
       badge(u)),
     u.status === "none" ? null : el("div", { class: "facts muted num" },
       el("span", {}, `Группы ${u.groups}/${u.max_groups}`),
@@ -156,7 +156,7 @@ function subscriptionCard(u) {
     listed: "Доступ через белый список, без срока. Если выдать подписку, дальше доступ будет зависеть только от неё.",
     none: "Доступа нет. Выдай подписку, и бот напишет пользователю сам.",
     expired: `Закончилась ${u.expires_at ? date(u.expires_at) : ""}. Публикации остановлены, группы и правила сохранены.`,
-    active: `До ${u.expires_at ? date(u.expires_at) : ""}. Роликов в день на группу: до ${u.videos_per_day}.`,
+    active: `До ${u.expires_at ? date(u.expires_at) : ""}. VK-аккаунтов: ${u.vk_accounts} из ${u.accounts}. Роликов в день на группу: до ${u.videos_per_day}.`,
   }[u.status];
   return el("section", { class: "card" },
     el("div", { class: "row" },
@@ -211,6 +211,9 @@ function renderUser(u) {
     listCard("Источники", u.source_list.map((s) => el("div", { class: "item" },
       el("div", { class: "grow cut" }, s.name),
       el("span", { class: "muted cut" }, (platforms[s.platform] || s.platform) + (s.account ? " · " + s.account : ""))))),
+    listCard("Оплаты", u.payments.map((p) => el("div", { class: "item" },
+      el("div", { class: "grow" }, `${date(p.at)} · №${p.id}` + (p.cancelled ? " · отменён" : "")),
+      el("span", { class: "num" }, fmt(p.amount) + " ₽")))),
     listCard("Причины ошибок за 7 дней", u.error_reasons.map(([name, n]) => el("div", { class: "item" },
       el("div", { class: "grow cut" }, name), el("span", { class: "num" }, fmt(n))))),
     el("section", { class: "card" }, el("h2", {}, "Отчёт"),
@@ -261,18 +264,39 @@ function openGrant(user) {
   const active = Boolean(user) && user.status === "active";
   let plan = active && state.plans.some((p) => p.code === user.plan) ? user.plan : state.plans[0].code;
   let days = active ? 30 : 3;
+  let accounts = user && user.accounts ? user.accounts : 1;
   const choices = active ? [0, 7, 30, 90] : [3, 7, 30, 90];
   const idField = el("input", { class: "field", inputmode: "numeric", placeholder: "Например 123456789", "aria-label": "Telegram ID" });
   const plans = el("div"), dayRow = el("div", { class: "days" }), until = el("p", { class: "until muted" });
   const custom = el("input", { class: "field num", inputmode: "numeric", placeholder: "Дней", "aria-label": "Другой срок в днях",
     oninput: () => { days = /^\d+$/.test(custom.value) ? Number(custom.value) : NaN; draw(); } });
+  const amountField = el("input", { class: "field num", inputmode: "numeric", placeholder: "0", "aria-label": "Получено рублей" });
+  const amountHint = el("button", { class: "chip num", onclick: () => { amountField.value = amountHint.dataset.amount || ""; } });
+  let quoteNo = 0;
+  async function drawQuote(ok) {
+    const no = ++quoteNo;
+    amountHint.hidden = true;
+    if (!ok) return;
+    const typed = user ? String(user.id) : idField.value.trim();
+    const id = /^[1-9]\d{0,14}$/.test(typed) ? typed : "0";
+    const q = await api(`/users/${id}/quote?plan=${plan}&days=${days}&accounts=${accounts}`).catch(() => null);
+    if (no !== quoteNo || !q || !q.amount) return;   // пока ждали, выбрали другое
+    amountHint.dataset.amount = q.amount;
+    amountHint.textContent = `По тарифу ${fmt(q.amount)} ₽` + (q.discount ? `, скидка ${q.discount}%` : "");
+    amountHint.hidden = false;
+  }
+  idField.addEventListener("change", draw);
+  const accountsText = el("b", { class: "num", "aria-live": "polite" });
+  const step = (text, label, delta) => el("button", { class: "chip", "aria-label": label, onclick: () => {
+    accounts = Math.min(state.maxAccounts, Math.max(1, accounts + delta)); draw(); } }, text);
+  const accountRow = el("div", { class: "days" }, step("−", "Меньше аккаунтов", -1), accountsText, step("+", "Больше аккаунтов", 1));
   const submit = el("button", { class: "btn", onclick: save }, active ? "Сохранить" : "Выдать подписку");
 
   function draw() {
     plans.replaceChildren(...state.plans.map((p) => el("button", {
       class: "plan", "aria-pressed": String(p.code === plan), onclick: () => { plan = p.code; draw(); } },
       el("b", { class: "grow" }, p.title),
-      el("span", { class: "muted num" }, `${p.max_groups} гр. · ${p.videos_per_day}/день`))));
+      el("span", { class: "muted num" }, `${p.max_groups} гр. · ${p.price ? fmt(p.price) + " ₽" : "бесплатно"}`))));
     const chips = choices.map((d) => el("button", {
       class: "chip num", "aria-pressed": String(!custom.value && d === days),
       onclick: () => { days = d; custom.value = ""; draw(); } }, d ? d + " дн" : "Без продления"));
@@ -281,16 +305,20 @@ function openGrant(user) {
     custom.before(...chips);   // поле не пересоздаём, иначе теряется фокус при вводе
     const ok = days >= (active ? 0 : 1) && days <= state.maxDays;
     submit.disabled = !ok;
+    accountsText.textContent = accounts === 1 ? "1 аккаунт" : `${accounts} акк., цена ×${accounts}`;
     const base = active ? user.expires_at : Date.now() / 1000;
     until.textContent = ok ? `Будет действовать до ${date(base + days * DAY)}` + (active && days ? ", дни добавятся к остатку" : "")
       : `Срок — от 1 до ${state.maxDays} дней`;
+    drawQuote(ok);
   }
 
   async function save() {
     const id = user ? String(user.id) : idField.value.trim();
     if (!/^[1-9]\d{0,14}$/.test(id)) { toast("Telegram ID — это число"); idField.focus(); return; }
+    const amount = amountField.value.replace(/\s/g, "") || "0";
+    if (!/^\d{1,7}$/.test(amount)) { toast("Сумма — целое число рублей"); amountField.focus(); return; }
     await busy(submit, "Сохраняю…", async () => {
-      const result = await api(`/users/${id}/subscription`, "POST", { plan, days });
+      const result = await api(`/users/${id}/subscription`, "POST", { plan, days, accounts, amount: Number(amount) });
       closeSheet();
       toast(result.notified ? "Подписка выдана, пользователь предупреждён"
         : "Подписка выдана, но сообщение не дошло: пусть нажмёт /start в боте");
@@ -303,7 +331,9 @@ function openGrant(user) {
   sheet.replaceChildren(el("div", { class: "panel", role: "dialog", "aria-modal": "true", "aria-label": "Подписка" },
     el("h1", {}, user ? nameOf(user) : "Подписка по ID"),
     user ? null : el("p", { class: "label" }, "Telegram ID"), user ? null : idField,
-    el("p", { class: "label" }, "Тариф"), plans, el("p", { class: "label" }, active ? "Продлить на" : "Срок"), dayRow, until,
+    el("p", { class: "label" }, "Тариф"), plans, el("p", { class: "label" }, "VK-аккаунтов оплачено"), accountRow,
+    el("p", { class: "label" }, active ? "Продлить на" : "Срок"), dayRow, until,
+    el("p", { class: "label" }, "Получено, ₽ (пусто, если не платил)"), el("div", { class: "days pay" }, amountField, amountHint),
     submit, el("button", { class: "btn soft", onclick: closeSheet }, "Отмена")));
   sheet.hidden = false;
   if (tg) tg.BackButton.show();
@@ -322,7 +352,7 @@ function back() {
 
 async function refresh() {
   const data = await api("/users");
-  Object.assign(state, { users: data.users, plans: data.plans, maxDays: data.max_days, warnDays: data.warn_days });
+  Object.assign(state, { users: data.users, plans: data.plans, maxDays: data.max_days, maxAccounts: data.max_accounts, warnDays: data.warn_days });
 }
 
 async function start() {

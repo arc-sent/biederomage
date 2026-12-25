@@ -14,7 +14,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY bot.py db.py vk.py scheduler.py source_reader.py downloader.py \
+COPY bot.py referrals.py db.py vk.py scheduler.py source_reader.py downloader.py \
      account_source.py parser_tiktok.py parser_youtube.py crypto.py video_processor.py \
      banner.py metrics.py vless_config.py subscriptions.py webapp_server.py ./
 COPY webapp ./webapp

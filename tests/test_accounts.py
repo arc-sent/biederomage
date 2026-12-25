@@ -42,21 +42,20 @@ def test_account_can_be_added_again_after_delete():
     assert db.get_accounts(TID)[0]["name"] == "Новый"
 
 
-def test_group_limit_is_total_across_accounts():
-    """Лимит MAX_GROUPS_PER_USER считается по пользователю, а не по каждому аккаунту."""
+def test_group_limit_is_per_account(monkeypatch):
+    """Каждый VK-аккаунт получает свой полный лимит групп (за каждый платят отдельно)."""
     _setup_user()
+    monkeypatch.setattr(db, "MAX_GROUPS_PER_ACCOUNT", 2)
     a1 = db.add_account(TID, "A1", TOKEN)
     a2 = db.add_account(TID, "A2", TOKEN)
-    half = db.MAX_GROUPS_PER_USER // 2
-    for i in range(half):
-        db.add_group(TID, vk_group_id=1000 + i, name=f"g{i}", account_id=a1)
-    for i in range(half, db.MAX_GROUPS_PER_USER):
-        db.add_group(TID, vk_group_id=1000 + i, name=f"g{i}", account_id=a2)
-    assert db.count_groups(TID) == db.MAX_GROUPS_PER_USER
-    with pytest.raises(db.GroupLimitError):
-        db.add_group(TID, vk_group_id=9999, name="extra", account_id=a1)
-    with pytest.raises(db.GroupLimitError):
-        db.add_group(TID, vk_group_id=9998, name="extra2", account_id=a2)
+    for gid, aid in ((1, a1), (2, a1), (3, a2), (4, a2)):
+        db.add_group(TID, vk_group_id=gid, name="g", account_id=aid)
+    for aid in (a1, a2):
+        with pytest.raises(db.GroupLimitError):
+            db.add_group(TID, vk_group_id=99, name="extra", account_id=aid)
+    with pytest.raises(db.GroupLimitError):   # перенос чужой группы на полный аккаунт
+        db.add_group(TID, vk_group_id=3, name="g", account_id=a1)
+    assert db.count_groups(TID) == 4
 
 
 def test_get_account():

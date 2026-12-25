@@ -128,10 +128,13 @@ def test_daily_limit_is_per_group_across_rules(tmp_path, monkeypatch):
     assert sum(_plan_all(monkeypatch)) == 0
 
 
-def test_without_subscription_rule_quota_is_unchanged(tmp_path, monkeypatch):
+@pytest.mark.parametrize("admin", [False, True])
+def test_three_videos_a_day_for_everyone(tmp_path, monkeypatch, admin):
     db.ensure_user(UID)
+    if admin:
+        monkeypatch.setattr(scheduler, "ADMIN_IDS", {UID})
     _rules(tmp_path, rules_per_group=2)
-    assert _plan_all(monkeypatch) == [5, 5]
+    assert _plan_all(monkeypatch) == [3, 0]
 
 
 def test_smaller_plan_keeps_first_groups_only(tmp_path, monkeypatch):
@@ -152,7 +155,7 @@ def test_expired_plans_nothing(tmp_path, monkeypatch):
 def test_plan_user_reset_rebuilds_queue(tmp_path, monkeypatch):
     db.ensure_user(UID)
     _rules(tmp_path, n_groups=2)
-    assert _plan_all(monkeypatch) == [5, 5]
+    assert _plan_all(monkeypatch) == [3, 3]
     result = subscriptions.grant(UID, "trial", 3, 9)
     assert result["shrunk"]
     asyncio.run(scheduler.plan_user(FakeJobQueue(), UID, reset=True))
