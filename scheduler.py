@@ -8,6 +8,7 @@
 """
 
 import asyncio
+import ctypes
 import logging
 import os
 import random
@@ -696,6 +697,7 @@ async def refresh_account_sources(context_or_app, on_result=None, full: bool = F
                     await on_result(s, i, len(sources), res, error)
                 except Exception:
                     logger.exception("Колбэк прогресса перепарсинга упал")
+        _release_memory()
         return refreshed
 
 
@@ -819,6 +821,19 @@ async def _notify_post(context, telegram_id: int, text: str) -> None:
         logger.info("Уведомление о публикации не доставлено: %s", telegram_id)
 
 
+try:
+    _libc = ctypes.CDLL("libc.so.6")
+    _libc.malloc_trim
+except (OSError, AttributeError):   # не Linux/glibc
+    _libc = None
+
+
+def _release_memory() -> None:
+    """Вернуть системе свободную память: сам glibc держит её за процессом сколько угодно."""
+    if _libc is not None:
+        _libc.malloc_trim(0)
+
+
 async def _publish_job(context) -> None:
     """Публикация одного запланированного видео в момент слота."""
     post_id = context.job.data["scheduled_post_id"]
@@ -879,8 +894,9 @@ async def _publish_job(context) -> None:
         if not vk_token:
             raise VKError(None, "VK токен не задан для этого аккаунта", stage="проверка токена")
 
-        # Включена «Обработка» — она и так кодирует в H.264: не перекодируем дважды.
-        processing_on = video_processor.is_enabled(
+        # «Обработка» и плашка сами дают H.264: не перекодируем дважды.
+        banner_job = _banner_job(rule_id, vk_token, vk_group_id, group_name)
+        processing_on = banner_job is not None or video_processor.is_enabled(
             db.get_setting(video_processor.SETTING_MODE, video_processor.OFF))
         downloading = True
         file_path, title = await _download(url, vk_token, h264=not processing_on)
@@ -890,7 +906,7 @@ async def _publish_job(context) -> None:
         file_path, proc_note = await _process(
             file_path, telegram_id, url=url, platform=platform,
             vk_group_id=vk_group_id, vk_group_name=group_name,
-            banner_job=_banner_job(rule_id, vk_token, vk_group_id, group_name),
+            banner_job=banner_job,
             h264_pending=processing_on,
         )
         await _publish_to_vk(account_id, vk_token, vk_group_id, file_path,
@@ -952,6 +968,7 @@ async def _publish_job(context) -> None:
                 os.remove(file_path)
             except OSError:
                 pass
+        _release_memory()
 
 
 # ─── Отчёт за день ────────────────────────────────────────────────────────────

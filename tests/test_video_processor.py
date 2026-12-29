@@ -52,7 +52,7 @@ def test_build_command_uses_preset_and_strips_metadata():
     assert cmd[-1] == "out.mp4"
     assert "libx264" in cmd
     assert cmd[cmd.index("-preset") + 1] == "superfast"
-    assert cmd[cmd.index("-crf") + 1] == "24"
+    assert cmd[cmd.index("-crf") + 1] == "25"
     # исходные метаданные (TikTok, GPS, creation_time) сносятся полностью
     assert cmd[cmd.index("-map_metadata") + 1] == "-1"
     # следы ffmpeg в тегах глушатся

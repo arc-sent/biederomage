@@ -5,6 +5,7 @@
 отличать временные сбои (ретраить) от фатальных.
 """
 
+import io
 import itertools
 import logging
 import os
@@ -12,6 +13,8 @@ import random
 import threading
 
 import requests
+from urllib3.fields import RequestField
+from urllib3.filepost import choose_boundary
 
 logger = logging.getLogger(__name__)
 
@@ -205,6 +208,38 @@ def fetch_groups_members(vk_token: str, group_ids: list[int]) -> dict[int, tuple
 
 # ─── Публикация ───────────────────────────────────────────────────────────────
 
+class FileForm:
+    """multipart/form-data с одним файлом, который читается с диска по мере отправки.
+
+    requests(files=…) собирает всё тело в памяти: ролик в 200 МБ занимал бы до 400–600 МБ.
+    """
+
+    def __init__(self, field: str, fileobj, filename: str, boundary: str | None = None):
+        boundary = boundary or choose_boundary()
+        part = RequestField(name=field, data=b"", filename=filename)
+        part.make_multipart()
+        self.content_type = f"multipart/form-data; boundary={boundary}"
+        size = os.fstat(fileobj.fileno()).st_size
+        head = f"--{boundary}\r\n{part.render_headers()}".encode()
+        tail = f"\r\n--{boundary}--\r\n".encode()
+        self._parts = [io.BytesIO(head), fileobj, io.BytesIO(tail)]
+        self._len = len(head) + size + len(tail)
+
+    def __len__(self) -> int:
+        return self._len
+
+    def read(self, size: int = -1) -> bytes:
+        while self._parts:
+            chunk = self._parts[0].read(size if size and size > 0 else 65536)
+            if chunk:
+                return chunk
+            self._parts.pop(0)
+        return b""
+
+    def __iter__(self):
+        return iter(self.read, b"")
+
+
 def upload_to_vk(
     vk_token: str,
     vk_group_id: int,
@@ -254,8 +289,9 @@ def upload_to_vk(
     stage = "загрузка файла в VK"
     try:
         with open(file_path, "rb") as f:
-            upload_resp = requests.post(upload_url, files={"video_file": f}, timeout=300,
-                                        proxies=proxies)
+            body = FileForm("video_file", f, os.path.basename(file_path))
+            upload_resp = requests.post(upload_url, data=body, timeout=300, proxies=proxies,
+                                        headers={"Content-Type": body.content_type})
             upload_resp.raise_for_status()
             logger.info("video upload response: %s", upload_resp.text[:500])
     except requests.exceptions.RequestException as exc:

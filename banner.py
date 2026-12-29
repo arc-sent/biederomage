@@ -49,6 +49,7 @@ REPEAT_GAP = float(os.getenv("BANNER_REPEAT_GAP", "8"))
 
 FPS = 30
 CLIP_SECONDS = 4.5      # один цикл — как --loop в прототипе
+VISIBLE_SECONDS = 4.05  # дальше кадры клипа пустые: плашка уже уехала (_enter)
 START_AT = 1.0          # первая плашка — через секунду после начала
 END_MARGIN = 0.5        # последняя плашка уходит за полсекунды до конца
 SS = 3                  # суперсэмплинг спрайтов: рисуем в 3×, уменьшаем — сглаживание
@@ -679,10 +680,10 @@ class BannerJob:
         return OverlayPlan(clip=clip, y=y, starts=show_times(self.cfg["when"], duration))
 
 
-def filter_graph(plan: OverlayPlan, scale: tuple[int, int] | None) -> str:
+def filter_graph(plan: OverlayPlan, scale: tuple[int, int] | None, fps: int | None = None) -> str:
     """filter_complex: [0:v] (+даунскейл) и копии клипа [1:v] в нужные секунды."""
     n = len(plan.starts)
-    parts = [f"[0:v]{'scale=%d:%d,' % scale if scale else ''}format=yuv420p[b0]"]
+    parts = [f"[0:v]{f'fps={fps},' if fps else ''}{'scale=%d:%d,' % scale if scale else ''}format=yuv420p[b0]"]
     if n == 1:
         parts.append("[1:v]format=argb,setpts=PTS-STARTPTS+%s/TB[o0]" % plan.starts[0])
     else:

@@ -48,6 +48,9 @@ services:
       - MAX_GROUPS_PER_ACCOUNT=${MAX_GROUPS_PER_ACCOUNT:-40}
       - MAX_VIDEOS_PER_GROUP_DAY=${MAX_VIDEOS_PER_GROUP_DAY:-3}
       - MIX_REPEAT_DAYS=${MIX_REPEAT_DAYS:-30}
+      # Видео: выше скольких к/с не кодировать (0 — без лимита); 0 во второй — плашка всегда с полным перекодом.
+      - VIDEO_MAX_FPS=${VIDEO_MAX_FPS:-30}
+      - BANNER_FAST=${BANNER_FAST:-1}
       # Рефералка: проценты деньгами / на свою подписку, скидка другу, минимум вывода (₽), задержка (дни).
       - REF_PERCENT=${REF_PERCENT:-15}
       - REF_CREDIT_PERCENT=${REF_CREDIT_PERCENT:-20}

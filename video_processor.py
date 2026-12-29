@@ -31,10 +31,18 @@ NICE = int(os.getenv("VIDEO_PROCESS_NICE", "10"))
 # Короткая сторона при включённом даунскейле (апскейла не делаем).
 DOWNSCALE_SHORT_SIDE = int(os.getenv("VIDEO_DOWNSCALE_SIDE", "720"))
 
+# Чаще кадров не кодируем: 60 к/с — вдвое больше работы. 0 — не ограничивать.
+MAX_FPS = int(os.getenv("VIDEO_MAX_FPS", "30"))
+# Плашка без полного перекода (splice.py). 0 — всегда кодировать ролик целиком.
+FAST_BANNER = os.getenv("BANNER_FAST", "1") != "0"
+# superfast без просмотра вперёд и B-кадров: на ~20% быстрее, размер почти тот же.
+LIGHT_X264 = "rc-lookahead=0:mbtree=0:weightp=0:bframes=0"
+
 # ─── Пресеты ──────────────────────────────────────────────────────────────────
 # Порядок = порядок кнопок в боте. Оценки — для вертикали 1080x1920, 60 c, 1 ядро.
 # Выше veryfast/faster не поднимаемся: medium на одном ядре это 2–4 минуты.
 OFF = "off"
+AAC = ["-c:a", "aac", "-b:a", "128k"]
 
 # Ключи в db.settings: режим перекода и тумблер даунскейла.
 SETTING_MODE = "video_process_mode"
@@ -42,7 +50,7 @@ SETTING_DOWNSCALE = "video_downscale"
 
 PRESETS: dict[str, dict] = {
     "ultrafast": {"label": "Быстро",          "x264": "ultrafast", "crf": 26, "eta": "~10–20 с"},
-    "superfast": {"label": "Сбалансированно", "x264": "superfast", "crf": 24, "eta": "~20–35 с"},
+    "superfast": {"label": "Сбалансированно", "x264": "superfast", "crf": 25, "eta": "~20–35 с"},
     "veryfast":  {"label": "Качественно",     "x264": "veryfast",  "crf": 23, "eta": "~35–70 с"},
     "faster":    {"label": "Максимум",        "x264": "faster",    "crf": 23, "eta": "~60–110 с"},
 }
@@ -78,8 +86,8 @@ def _probe(path: str) -> dict:
     """Длительность и размер кадра. Пустой dict, если ffprobe не смог."""
     try:
         res = subprocess.run(
-            ["ffprobe", "-v", "error", "-select_streams", "v:0",
-             "-show_entries", "stream=width,height:format=duration",
+            ["ffprobe", "-v", "error",
+             "-show_entries", "stream=codec_name,codec_type,width,height,avg_frame_rate:format=duration",
              "-of", "default=noprint_wrappers=1:nokey=0", path],
             capture_output=True, text=True, timeout=60,
         )
@@ -87,11 +95,25 @@ def _probe(path: str) -> dict:
         logger.exception("ffprobe не сработал — обрабатываю вслепую")
         return {}
 
-    out = {}
+    out, codec = {}, None
     for line in res.stdout.splitlines():
         key, _, val = line.partition("=")
         key, val = key.strip(), val.strip()
         if not val or val == "N/A":
+            continue
+        if key == "codec_name":
+            codec = val
+            continue
+        if key == "codec_type":
+            if val == "audio":
+                out.setdefault("audio", codec)
+            continue
+        if key in out:      # второй видеопоток (обложка) — не наш кадр
+            continue
+        if key == "avg_frame_rate":
+            num, _, den = val.partition("/")
+            if num.isdigit() and den.isdigit() and int(num) and int(den) and "fps" not in out:
+                out["fps"] = int(num) / int(den)
             continue
         try:
             out[key] = float(val) if key == "duration" else int(val)
@@ -138,7 +160,8 @@ def _fake_metadata(now: datetime | None = None) -> list[str]:
 # ─── Сборка команды ───────────────────────────────────────────────────────────
 
 def build_command(src: str, dst: str, mode: str | None, *, scale: tuple[int, int] | None = None,
-                  metadata: list[str] | None = None, overlay=None) -> list[str]:
+                  metadata: list[str] | None = None, overlay=None, fps: int | None = None,
+                  audio: list[str] | None = None) -> list[str]:
     """Полная командная строка ffmpeg для перекодирования.
 
     mode=None — обработка выключена, но нужна плашка (overlay): кодируем пресетом
@@ -157,10 +180,11 @@ def build_command(src: str, dst: str, mode: str | None, *, scale: tuple[int, int
     cmd += ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", src]
     if overlay is not None:
         import banner
-        cmd += ["-i", overlay.clip, "-filter_complex", banner.filter_graph(overlay, scale),
+        cmd += ["-i", overlay.clip, "-filter_complex", banner.filter_graph(overlay, scale, fps),
                 "-map", "[vout]", "-map", "0:a?"]
-    elif scale:
-        cmd += ["-vf", f"scale={scale[0]}:{scale[1]}"]
+    elif scale or fps:
+        cmd += ["-vf", ",".join(([f"fps={fps}"] if fps else [])
+                                + ([f"scale={scale[0]}:{scale[1]}"] if scale else []))]
     if fake:
         cmd += ["-map_metadata", "-1"]  # снести всё исходное: TikTok, GPS, encoder
     cmd += [
@@ -171,7 +195,8 @@ def build_command(src: str, dst: str, mode: str | None, *, scale: tuple[int, int
         "-profile:v", "high",
         # На 1 ядре многопоточность x264 только добавляет переключений контекста.
         "-threads", "1",
-        "-c:a", "aac", "-b:a", "128k",
+        *(["-x264-params", LIGHT_X264] if x264 == "superfast" else []),
+        *(audio or AAC),
         # bitexact глушит теги Lavf/Lavc — следы перекодирования ffmpeg.
         "-fflags", "+bitexact", "-flags:v", "+bitexact", "-flags:a", "+bitexact",
         # use_metadata_tags нужен, чтобы mp4 принял нестандартные ключи (com.android.*)
@@ -213,6 +238,7 @@ def render_video(path: str, mode: str | None, downscale: bool = False,
     info = _probe(path)
     duration = info.get("duration")
     width, height = info.get("width"), info.get("height")
+    fps = MAX_FPS if MAX_FPS and info.get("fps", 0) > MAX_FPS * 1.05 else None
     scale = None
     if proc_on and downscale and width and height:
         scale = _scale_size(width, height)
@@ -239,26 +265,53 @@ def render_video(path: str, mode: str | None, downscale: bool = False,
             return path, "skipped", "; ".join(notes or ["без плашки"]), warnings
         if duration and duration > MAX_DURATION:
             return path, "skipped", "; ".join([f"> {MAX_DURATION} с"] + notes), warnings
-        new_path, status, detail = _encode(path, mode, scale, None, TIMEOUT)
+        new_path, status, detail = _encode(path, mode, scale, None, TIMEOUT, fps)
         if notes and status == "done":
             detail += "; " + "; ".join(notes)
         return new_path, status, detail, warnings
 
     # Длинный ролик кодируется дольше: даём ffmpeg время пропорционально длительности.
     timeout = max(TIMEOUT, int((duration or 0) * 5))
-    new_path, status, detail = _encode(path, mode if proc_on else None, scale, plan, timeout)
+    audio = None
+    if not proc_on:
+        # AAC копируем, прочее кодируем: «Обработка» выключена, звук менять незачем.
+        audio = ["-c:a", "copy"] if info.get("audio") == "aac" else AAC
+        if FAST_BANNER:
+            fast = _splice(path, plan, audio, timeout)
+            if fast:
+                return fast[0], "done", fast[1], warnings
+    new_path, status, detail = _encode(path, mode if proc_on else None, scale, plan, timeout, fps, audio)
     if status == "done":
         return new_path, status, detail, warnings
     warnings.append(f"плашка: {detail}")
     if proc_on and not (duration and duration > MAX_DURATION):
-        new_path, status, detail = _encode(path, mode, scale, None, TIMEOUT)
+        new_path, status, detail = _encode(path, mode, scale, None, TIMEOUT, fps)
         return new_path, status, (detail + "; без плашки") if status == "done" else detail, warnings
     return path, "skipped", "без плашки (ошибка ffmpeg)", warnings
 
 
-def _encode(path: str, mode: str | None, scale, overlay, timeout: int) -> tuple[str, str, str]:
+def _splice(path: str, plan, audio: list[str], timeout: int) -> tuple[str, str] | None:
+    """Плашка без полного перекода. None — не вышло, вызывающий кодирует ролик целиком."""
+    import splice
     out_path = f"{path}.proc.mp4"
-    cmd = build_command(path, out_path, mode, scale=scale, overlay=overlay)
+    prefix = ["nice", "-n", str(NICE)] if NICE > 0 and shutil.which("nice") else []
+    try:
+        share = splice.overlay(path, plan, out_path, audio_args=audio, timeout=timeout, prefix=prefix)
+    except splice.NotSuitable as exc:
+        logger.info("Быстрая плашка не подходит (%s) — кодирую целиком", exc)
+    except Exception as exc:
+        logger.warning("Быстрая плашка не удалась (%s) — кодирую целиком", exc)
+    else:
+        logger.info("Плашка наложена, перекодировано %.0f%% ролика: %s", share * 100, out_path)
+        return out_path, f"плашка, перекодировано {share:.0%}"
+    cleanup(out_path)
+    return None
+
+
+def _encode(path: str, mode: str | None, scale, overlay, timeout: int, fps: int | None = None,
+            audio: list[str] | None = None) -> tuple[str, str, str]:
+    out_path = f"{path}.proc.mp4"
+    cmd = build_command(path, out_path, mode, scale=scale, overlay=overlay, fps=fps, audio=audio)
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
