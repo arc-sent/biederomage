@@ -32,6 +32,7 @@ from dotenv import load_dotenv
 import db
 import scheduler
 import subscriptions
+import terms
 import referrals
 import webapp_server
 import account_source
@@ -151,15 +152,20 @@ def _get_current_account(telegram_id: int, user_data: dict):
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     db.ensure_user(update.effective_user.id)
     _bind_referrer(update)
-    await update.message.reply_text(
+    await _welcome(update.message, update.effective_user.id)
+
+
+async def _welcome(message, telegram_id: int) -> None:
+    await message.reply_text(
         "Привет! Я сам публикую видео из TikTok и YouTube в твои VK-группы по расписанию.\n\n"
         "Как настроить:\n"
         f"1. {BTN_ACCOUNTS} — добавь свой VK-аккаунт (токен). На странице должно быть не больше 50 групп.\n"
         f"2. {BTN_GROUPS} — добавь целевые группы VK.\n"
         f"3. {BTN_SOURCES} — добавь источники (TikTok-аккаунты и YouTube-каналы).\n"
         f"4. {BTN_RULES} — свяжи источник с группой и настрой расписание.\n\n"
-        "Дальше публикация идёт автоматически.",
-        reply_markup=main_keyboard(update.effective_user.id),
+        "Дальше публикация идёт автоматически.\n\n"
+        "Условия использования: /terms",
+        reply_markup=main_keyboard(telegram_id),
     )
 
 
@@ -2586,7 +2592,8 @@ async def _reply_denied(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     # Сначала «новый ли», потом привязка: она сама создаёт запись о пользователе.
     # И то и другое до паузы в минуту, иначе ссылка сразу после обычного /start потеряется.
     is_new = not expired and _remember_user(user)
-    invited = not expired and _bind_referrer(update)
+    if not expired:
+        _bind_referrer(update)
     now = time.time()
     if now - _denied_replied.get(user.id, 0) < 60:
         return
@@ -2595,15 +2602,21 @@ async def _reply_denied(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await message.reply_text("⛔ Подписка закончилась. Группы и правила сохранены — "
                                  "после продления всё продолжится.")
         return
+    await _request_access(message, user, context.bot, is_new)
+
+
+async def _request_access(message, user, tg_bot, notify_owner: bool) -> None:
+    """Ответить тому, у кого нет подписки, и передать его просьбу владельцу."""
+    invited = referrals.is_first_payment(user.id)
     await message.reply_text(
         f"Доступ к боту — по подписке, её выдаёт администратор.\nТвой ID: {user.id}\n\n"
         "Запрос отправлен. Когда доступ откроют, придёт сообщение."
         + (f"\n\n🎁 Ты пришёл по приглашению: скидка {referrals.DISCOUNT_PERCENT}% на первый месяц."
            if invited else ""))
-    if is_new:
+    if notify_owner:
         who = f"{user.full_name}" + (f" (@{user.username})" if user.username else "")
         try:
-            await context.bot.send_message(
+            await tg_bot.send_message(
                 scheduler.OWNER_ID, f"🙋 Просит доступ: {who}\nID: {user.id}\n"
                                     + ("Пришёл по приглашению.\n" if invited else "") + "\n"
                                     f"Выдать: /grant {user.id} trial 3",
@@ -2626,9 +2639,74 @@ def _wants_referral(update: Update) -> bool:
     return text == BTN_REF or text.split("@")[0] == "/ref"
 
 
+# ─── Пользовательское соглашение (terms.py) ───────────────────────────────────
+
+_terms_shown: dict[int, float] = {}   # когда последний раз показали тому, у кого нет доступа
+
+
+async def _ask_terms(update: Update) -> bool:
+    """Показать соглашение тому, кто его ещё не принял. True — апдейт дальше не пускать.
+
+    Публикации по уже настроенным правилам от этого не зависят: закрыто только управление."""
+    user, query = update.effective_user, getattr(update, "callback_query", None)
+    message = getattr(update, "message", None)
+    if not user or _is_admin(user.id) or (query and query.data == "terms_ok") or terms.accepted_at(user.id):
+        return False
+    if not _is_allowed(user.id) and not (_wants_referral(update) and referrals.can_invite(user.id)):
+        chat = getattr(update, "effective_chat", None)
+        if (db.get_subscription(user.id) or not message or not chat or chat.type != "private"
+                or not (message.text or "").startswith("/start")):
+            return False   # ответит обычный отказ в доступе
+        _bind_referrer(update)   # до паузы, иначе ссылка сразу после обычного /start потеряется
+        if time.time() - _terms_shown.get(user.id, 0) < 60:
+            return True
+        _terms_shown[user.id] = time.time()
+    elif message:
+        _bind_referrer(update)
+    if query:
+        await query.answer("Сначала прими условия")
+        message = query.message
+    if message:
+        await message.reply_text(terms.TEXT, reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("✅ Принимаю", callback_data="terms_ok")]]))
+    return True
+
+
+async def terms_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """«Принимаю»: записать согласие и сразу показать следующий шаг."""
+    query, user = update.callback_query, update.effective_user
+    is_first = terms.accept(user.id)
+    await query.answer("Принято" if is_first else "Условия уже приняты")
+    if not is_first:
+        return
+    logger.info("Соглашение v%s принял telegram_id=%s", terms.VERSION, user.id)
+    await _edit_quiet(query, f"{terms.TEXT}\n\n✅ Принято {_fmt_ts(int(time.time()))} МСК", None)
+    _remember_user(user)
+    if _is_allowed(user.id):
+        await _welcome(query.message, user.id)
+    elif referrals.can_invite(user.id):
+        await query.message.reply_text("Приглашения и заработок: /ref")
+    else:
+        await _request_access(query.message, user, context.bot, True)
+
+
+async def cmd_terms(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(terms.TEXT)
+
+
 async def access_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Первым в цепочке: чужие апдейты молча отбрасываются, остальные обработчики их не видят."""
     user = update.effective_user
+    try:
+        stop = await _ask_terms(update)
+    except Exception:   # не смогли показать — без согласия всё равно не пускаем
+        logger.exception("Не удалось показать соглашение: %s", user.id)
+        stop = True
+    if stop:
+        raise ApplicationHandlerStop
+    query = getattr(update, "callback_query", None)
+    if user and query and query.data == "terms_ok":
+        return   # нажать «Принимаю» может и тот, у кого доступа ещё нет
     if _is_allowed(user.id if user else None):
         if user:
             _remember_user(user)
@@ -3472,6 +3550,8 @@ def main() -> None:
     app.add_handler(CommandHandler("grant", cmd_grant))
     app.add_handler(CommandHandler("modes", cmd_modes))
     app.add_handler(CommandHandler("ref", cmd_ref))
+    app.add_handler(CommandHandler("terms", cmd_terms))
+    app.add_handler(CallbackQueryHandler(terms_button, pattern=r"^terms_ok$"))
     app.add_handler(CommandHandler("paid", cmd_paid))
     app.add_handler(CommandHandler("refund", cmd_refund))
     app.add_handler(CommandHandler("partner", cmd_partner))

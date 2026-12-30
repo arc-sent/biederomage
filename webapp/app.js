@@ -222,6 +222,7 @@ function renderUser(u) {
     tg ? null : el("button", { class: "muted", onclick: back }, "← Назад"),
     el("h1", {}, nameOf(u)),
     el("div", { class: "muted" }, handle(u) + (u.last_seen ? " · последний визит " + date(u.last_seen) : "")),
+    u.status === "admin" ? null : el("div", { class: "muted" }, u.terms_at ? "Соглашение принял " + date(u.terms_at) : "Соглашение ещё не принял"),
     subscriptionCard(u),
     referralCard(u),
     el("section", { class: "card stats num" },

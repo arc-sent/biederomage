@@ -23,6 +23,7 @@ import metrics
 import referrals
 import scheduler
 import subscriptions
+import terms
 
 logger = logging.getLogger(__name__)
 
@@ -172,7 +173,7 @@ def _details(uid: int, access) -> dict | None:
                 "platform": s["platform"] if s["kind"] == "account" else "db"}
                for s in db.get_sources(uid)]
     return {**user, "days": [{"day": d, "posts": n} for d, n in per_day.items()],
-            "group_list": groups, "source_list": sources,
+            "group_list": groups, "source_list": sources, "terms_at": terms.accepted_at(uid),
             "referral": {**referrals.summary(uid), "referrer": referrals.referrer_of(uid),
                          "twins": referrals.shared_with(uid), "default_percent": referrals.PERCENT},
             "payments": [{"id": p["id"], "at": p["created_at"], "amount": p["amount"],

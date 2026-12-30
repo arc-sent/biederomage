@@ -66,6 +66,14 @@ def init_db() -> None:
                 last_seen   INTEGER
             );
 
+            -- Согласия с условиями (terms.py). Без внешнего ключа: запись переживает всё.
+            CREATE TABLE IF NOT EXISTS terms_accepted (
+                telegram_id INTEGER NOT NULL,
+                version     INTEGER NOT NULL,
+                accepted_at INTEGER NOT NULL,
+                PRIMARY KEY (telegram_id, version)
+            );
+
             -- Выдаёт админ (subscriptions.py). Лимиты — копия тарифа на момент выдачи.
             CREATE TABLE IF NOT EXISTS subscriptions (
                 telegram_id    INTEGER PRIMARY KEY,

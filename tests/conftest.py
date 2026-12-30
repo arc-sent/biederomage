@@ -14,10 +14,11 @@ os.environ["DATA_DIR"] = _TEST_DATA_DIR
 import pytest
 
 import db  # noqa: E402
+import terms  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
-def fresh_db():
+def fresh_db(request, monkeypatch):
     """Чистая база перед каждым тестом.
 
     На Windows SQLite WAL-файлы могут оставаться заблокированными после теста.
@@ -31,6 +32,8 @@ def fresh_db():
         except PermissionError:
             pass  # файл ещё заблокирован; init_db перезапишет схему поверх
     db.init_db()
+    if request.module.__name__ != "test_terms":   # остальным тестам экран соглашения не нужен
+        monkeypatch.setattr(terms, "accepted_at", lambda uid: 1)
     yield
     gc.collect()  # закрыть соединения теста до следующей итерации
 
