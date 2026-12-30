@@ -31,6 +31,8 @@ def sign(uid=ADMIN, token=TOKEN, age=0, **extra):
 
 
 class _Bot:
+    username = "test_bot"
+
     def __init__(self, fail=False):
         self.sent, self.docs, self.fail = [], [], fail
 

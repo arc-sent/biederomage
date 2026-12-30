@@ -87,3 +87,4 @@ button:disabled { opacity: .5; cursor: default; }
 .toast.on { opacity: 1; transform: translate(-50%, 0); }
 .empty { text-align: center; padding: 34px 16px; }
 @media (prefers-reduced-motion: reduce) { .toast { transition: none; } }
+.chip.wrap { white-space: normal; text-align: left; height: auto; max-width: 100%; flex: 0 1 auto; }

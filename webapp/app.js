@@ -167,6 +167,32 @@ function subscriptionCard(u) {
     u.status === "active" ? el("button", { class: "btn danger", onclick: (e) => revoke(u, e.currentTarget) }, "Отключить") : null);
 }
 
+function referralCard(u) {
+  const r = u.referral;
+  if (u.status === "admin") return null;
+  const partner = r.partner !== null;
+  const field = el("input", { class: "field num", inputmode: "numeric", value: String(r.partner ?? r.default_percent), "aria-label": "Процент партнёра" });
+  const set = (percent, button) => busy(button, "Сохраняю…", async () => {
+    const result = await api(`/users/${u.id}/partner`, "POST", { percent });
+    toast(result.notified ? "Сохранено, пользователь предупреждён" : "Сохранено, но сообщение не доставлено");
+    openUser(u.id);
+  });
+  const save = (e) => {
+    if (!/^\d{1,2}$/.test(field.value.trim())) { toast("Процент — число от 1 до 50"); field.focus(); return; }
+    set(Number(field.value), e.currentTarget);
+  };
+  return el("section", { class: "card" },
+    el("h2", {}, partner ? `Партнёр: ${r.partner}% деньгами` : `Рефералка: скидка ${r.percent}%`),
+    el("p", { class: "muted" }, `Пригласил ${r.invited}, засчитано ${r.active}.`
+      + (partner || r.cash || r.hold ? ` К выплате ${fmt(r.cash)} ₽, ждут срока ${fmt(r.hold)} ₽, выплачено ${fmt(r.paid)} ₽.` : "")
+      + (r.referrer ? ` Его пригласил ${r.referrer}.` : "")),
+    r.cheat ? el("p", { class: "muted" }, `🚫 Похожи на вторые аккаунты: ${r.cheat}, не засчитаны.`) : null,
+    r.twins.length ? el("p", { class: "muted" }, `⚠️ Те же группы VK у id ${r.twins.join(", ")}.`) : null,
+    el("p", { class: "label" }, "Выплаты деньгами, %"),
+    el("div", { class: "days pay" }, field, el("button", { class: "chip", onclick: save }, partner ? "Изменить" : "Сделать партнёром"),
+      partner ? el("button", { class: "chip", onclick: (e) => set(null, e.currentTarget) }, "Убрать выплаты") : null));
+}
+
 function chartCard(u) {
   const max = Math.max(1, ...u.days.map((d) => d.posts));
   const total = u.days.reduce((sum, d) => sum + d.posts, 0);
@@ -197,6 +223,7 @@ function renderUser(u) {
     el("h1", {}, nameOf(u)),
     el("div", { class: "muted" }, handle(u) + (u.last_seen ? " · последний визит " + date(u.last_seen) : "")),
     subscriptionCard(u),
+    referralCard(u),
     el("section", { class: "card stats num" },
       el("div", {}, el("strong", {}, `${u.groups}/${u.max_groups}`), el("span", { class: "muted" }, "групп")),
       el("div", {}, el("strong", {}, fmt(u.posts)), el("span", { class: "muted" }, "роликов, 7 дн")),
@@ -271,7 +298,7 @@ function openGrant(user) {
   const custom = el("input", { class: "field num", inputmode: "numeric", placeholder: "Дней", "aria-label": "Другой срок в днях",
     oninput: () => { days = /^\d+$/.test(custom.value) ? Number(custom.value) : NaN; draw(); } });
   const amountField = el("input", { class: "field num", inputmode: "numeric", placeholder: "0", "aria-label": "Получено рублей" });
-  const amountHint = el("button", { class: "chip num", onclick: () => { amountField.value = amountHint.dataset.amount || ""; } });
+  const amountHint = el("button", { class: "chip num wrap", onclick: () => { amountField.value = amountHint.dataset.amount || ""; } });
   let quoteNo = 0;
   async function drawQuote(ok) {
     const no = ++quoteNo;
@@ -282,7 +309,7 @@ function openGrant(user) {
     const q = await api(`/users/${id}/quote?plan=${plan}&days=${days}&accounts=${accounts}`).catch(() => null);
     if (no !== quoteNo || !q || !q.amount) return;   // пока ждали, выбрали другое
     amountHint.dataset.amount = q.amount;
-    amountHint.textContent = `По тарифу ${fmt(q.amount)} ₽` + (q.discount ? `, скидка ${q.discount}%` : "");
+    amountHint.textContent = `По тарифу ${fmt(q.amount)} ₽` + (q.discount ? `, скидка ${fmt(q.discount)} ₽` : "") + (q.warning ? `. ⚠️ ${q.warning}` : "");
     amountHint.hidden = false;
   }
   idField.addEventListener("change", draw);

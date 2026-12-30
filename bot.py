@@ -2621,7 +2621,7 @@ def _bind_referrer(update: Update) -> bool:
 def _wants_referral(update: Update) -> bool:
     query, message = getattr(update, "callback_query", None), getattr(update, "message", None)
     if query:
-        return bool(re.fullmatch(r"ref_(open|cash|cashok|days|daysok)", query.data or ""))
+        return bool(re.fullmatch(r"ref_(open|cash|cashok)", query.data or ""))
     text = (getattr(message, "text", None) or "").strip()
     return text == BTN_REF or text.split("@")[0] == "/ref"
 
@@ -2638,8 +2638,8 @@ async def access_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         logger.warning("Чужая или удалённая запись: telegram_id=%s кнопка=%r", user.id, query.data)
         await query.answer("Не найдено — открой список заново", show_alert=True)
         raise ApplicationHandlerStop
-    if user and _wants_referral(update) and db.get_subscription(user.id):
-        return   # подписка кончилась, но заработанный бонус забрать можно
+    if user and _wants_referral(update) and referrals.can_invite(user.id):
+        return   # подписка кончилась или это партнёр без подписки: заработанное забрать можно
     logger.info("Доступ закрыт для telegram_id=%s", user.id if user else None)
     try:
         await _reply_denied(update, context)
@@ -2899,8 +2899,14 @@ async def cmd_grant(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text(f"❌ {exc}")
         return
     until = f"{datetime.fromtimestamp(sub['expires_at'], tz=MOSCOW_TZ):%d.%m.%Y}"
-    price = (f"\n💰 По тарифу это {quote['amount']} ₽. Когда получишь деньги: /paid {uid} {quote['amount']}"
-             if quote["amount"] else "")
+    price = ""
+    if quote["amount"]:
+        off = f" (скидка {quote['discount']} ₽ уже вычтена)" if quote["discount"] else ""
+        own = f" {quote['own']}" if quote["own"] else ""
+        price = (f"\n💰 По тарифу это {quote['amount']} ₽{off}. "
+                 f"Когда получишь деньги: /paid {uid} {quote['amount']}{own}")
+    if quote["warning"]:
+        price += f"\n⚠️ {quote['warning']}"
     await update.message.reply_text(
         f"✅ {uid}: «{subscriptions.plan_title(plan)}» до {until}, VK-аккаунтов: {sub['accounts']}.{price}"
         + ("" if notified else "\n⚠️ Сообщение ему не доставлено: пусть нажмёт /start в боте."))
@@ -2909,31 +2915,42 @@ async def cmd_grant(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 # ─── Рефералка (referrals.py) ─────────────────────────────────────────────────
 
 def ref_view(telegram_id: int, bot_username: str) -> tuple[str, InlineKeyboardMarkup]:
-    s, (cash, credit) = referrals.summary(telegram_id), referrals.percents(telegram_id)
-    link = f"https://t.me/{bot_username}?start=ref_{telegram_id}"
-    lines = ["🤝 Пригласи друга", "",
-             f"Ты получаешь {cash}% с каждой его оплаты, пока он платит. Или {credit}%, если берёшь "
-             "бонус на свою подписку.",
-             f"Друг получает скидку {referrals.DISCOUNT_PERCENT}% на первый месяц.", "",
-             f"Твоя ссылка:\n{link}", "",
-             f"👥 Пришло: {s['invited']} · сейчас платят: {s['paying']}",
-             f"💰 Доступно: {s['cash']} ₽ деньгами или {s['credit']} ₽ на подписку"]
-    if s["hold"]:
-        lines.append(f"⏳ Ещё {s['hold']} ₽ откроются через {referrals.HOLD_DAYS} дн. после оплаты друга")
+    s = referrals.summary(telegram_id)
+    link = referrals.link(bot_username, telegram_id)
+    lines = ["🤝 Пригласи друга", ""]
+    if s["partner"] is not None:
+        lines.append(f"Ты партнёр: {s['partner']}% деньгами с каждой оплаты друга, пока он платит.")
+    else:
+        lines.append(f"Каждый платящий друг — скидка {referrals.STEP_PERCENT}% на твою подписку, "
+                     f"максимум {referrals.MAX_PERCENT}%. Больше друзей — больше скидка.")
+    lines += [f"Друг получает скидку {referrals.DISCOUNT_PERCENT}% на первый месяц.", "",
+              f"Твоя ссылка:\n{link}", "",
+              f"👥 Пришло: {s['invited']} · засчитано: {s['active']}"]
+    if s["wait"]:
+        lines.append(f"⏳ Оплатили, ещё не засчитаны: {s['wait']}")
+    if s["cheat"]:
+        lines.append(f"🚫 Не засчитаны, их группы VK уже есть у другого пользователя: {s['cheat']}")
+    if s["partner"] is None:
+        lines.append(f"🎁 Твоя скидка сейчас: {s['percent']}%"
+                     + (f", но не больше {s['budget']} ₽" if s["percent"] else ""))
+        lines += ["", f"Друг засчитывается через {referrals.HOLD_DAYS} дн. после оплаты, если у него выходят "
+                  "ролики. Скидка действует на месяц при продлении, пока друзья платят. Всего скидок — "
+                  f"не больше {referrals.BUDGET_PERCENT}% от того, что заплатили друзья."]
+    if s["partner"] is not None or s["cash"] or s["hold"]:
+        lines.append(f"💰 Доступно к выводу: {s['cash']} ₽")
+        if s["hold"]:
+            lines.append(f"⏳ Ещё {s['hold']} ₽ откроются через {referrals.HOLD_DAYS} дн. после оплаты друга")
+        if s["cash"] < referrals.MIN_PAYOUT:
+            lines.append(f"Вывести можно от {referrals.MIN_PAYOUT} ₽.")
     if s["requested"]:
         lines.append(f"📤 Ждёт выплаты: {s['requested']} ₽")
     if s["paid"]:
         lines.append(f"✅ Выплачено за всё время: {s['paid']} ₽")
-    if s["cash"] < referrals.MIN_PAYOUT:
-        lines += ["", f"Деньгами можно вывести от {referrals.MIN_PAYOUT} ₽."]
     rows = [[InlineKeyboardButton("📨 Отправить другу", url="https://t.me/share/url?" + urlencode(
         {"url": link, "text": "Бот сам публикует видео из TikTok и YouTube в группы VK. "
                               f"По этой ссылке скидка {referrals.DISCOUNT_PERCENT}% на первый месяц."}))]]
     if s["cash"] >= max(1, referrals.MIN_PAYOUT):
         rows.append([InlineKeyboardButton(f"💸 Вывести {s['cash']} ₽", callback_data="ref_cash")])
-    days = referrals.credit_days(telegram_id, s["credit"])
-    if days:
-        rows.append([InlineKeyboardButton(f"🎫 На свою подписку: +{days} дн.", callback_data="ref_days")])
     return "\n".join(lines), InlineKeyboardMarkup(rows)
 
 
@@ -2950,27 +2967,32 @@ def _who(telegram_id: int) -> str:
 
 
 def _payout_text(p) -> str:
-    if p["kind"] == "cash":
-        return (f"💸 Вывод №{p['id']}: {p['amount']} ₽\n{_who(p['telegram_id'])}\n\n"
-                "Напиши человеку, переведи деньги сам и нажми «Готово».")
-    return (f"🎫 Заявка №{p['id']}: бонус {p['amount']} ₽ на подписку, это "
-            f"{referrals.credit_days(p['telegram_id'], p['amount'])} дн.\n{_who(p['telegram_id'])}\n\n"
-            "Подписка у человека закончилась. «Готово» — продлить её.")
+    people = referrals.friends(p["telegram_id"])
+    cheat = (f"\n🚫 Не засчитано {len(people['cheat'])}: те же группы VK у других пользователей"
+             if people["cheat"] else "")
+    return (f"💸 Вывод №{p['id']}: {p['amount']} ₽\n{_who(p['telegram_id'])}\n"
+            f"Друзей платит: {len(people['active']) + len(people['wait'])}{cheat}\n\n"
+            "Напиши человеку, переведи деньги сам и нажми «Готово».")
 
 
 def partners_text() -> str:
     got, bonus = referrals.income(int(time.time()) - 30 * 86400)
-    lines = ["🤝 Рефералка", "", f"За 30 дн. получено {got} ₽, бонусов начислено {bonus} ₽", ""]
-    people = referrals.partners()
+    lines = ["🤝 Рефералка", "", f"За 30 дн. получено {got} ₽, партнёрам начислено {bonus} ₽", ""]
+    people = referrals.inviters()
     for p in people[:25]:
-        lines.append(f"• {_who(p['id'])}: пришло {p['invited']}, платят {p['paying']}, "
-                     f"должен {p['cash'] + p['hold'] + p['requested']} ₽, выплачено {p['paid']} ₽")
+        if p["partner"] is not None:
+            deal = f"партнёр {p['partner']}%, должен {p['cash'] + p['hold'] + p['requested']} ₽, выплачено {p['paid']} ₽"
+        else:
+            deal = f"скидка {p['percent']}%"
+        lines.append(f"• {_who(p['id'])}: {deal}. Пришло {p['invited']}, засчитано {p['active']}"
+                     + (f", 🚫 похожи на вторые аккаунты: {p['cheat']}" if p["cheat"] else ""))
     if len(people) > 25:
         lines.append(f"…и ещё {len(people) - 25}")
     if not people:
         lines.append("Пока никто никого не пригласил.")
-    lines += ["", "/paid ID сумма — записать оплату", "/refund номер — отменить оплату и бонус",
-              "/refrate ID процент — личный процент партнёра (без процента — вернуть обычный)"]
+    lines += ["", f"/partner ID процент — партнёр с выплатами (без процента — {referrals.PERCENT}%)",
+              "/partner ID off — вернуть обычную скидку",
+              "/paid ID сумма — записать оплату", "/refund номер — отменить оплату"]
     return "\n".join(lines)
 
 
@@ -2981,19 +3003,11 @@ async def cmd_ref(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         for p in referrals.pending_payouts()[:20]:
             await update.message.reply_text(_payout_text(p), reply_markup=_payout_kb(p["id"]))
         return
-    if scheduler.is_admin(uid) or not db.get_subscription(uid):
+    if scheduler.is_admin(uid) or not referrals.can_invite(uid):
         await update.message.reply_text("Приглашать друзей можно, если у тебя есть подписка.")
         return
     text, kb = ref_view(uid, context.bot.username)
     await update.message.reply_text(text, reply_markup=kb, disable_web_page_preview=True)
-
-
-async def _extend_by_credit(app, payout: dict) -> int:
-    """Продлить подписку на бонус из заявки. Вернуть дни."""
-    uid = payout["telegram_id"]
-    days = referrals.credit_days(uid, payout["amount"])
-    await webapp_server.grant_and_notify(app, uid, db.get_subscription(uid)["plan"], days, uid)
-    return days
 
 
 async def ref_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3009,37 +3023,19 @@ async def ref_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                                  "Номер карты сюда не присылай.",
                           InlineKeyboardMarkup([[InlineKeyboardButton("✅ Да, вывести", callback_data="ref_cashok")], back]))
         return
-    if data == "ref_days":
-        await query.answer()
-        await _edit_quiet(query, f"Потратить бонус {s['credit']} ₽ на свою подписку? Это "
-                                 f"+{referrals.credit_days(uid, s['credit'])} дн. Вывести его деньгами потом нельзя.",
-                          InlineKeyboardMarkup([[InlineKeyboardButton("✅ Да, продлить", callback_data="ref_daysok")], back]))
-        return
     note = ""
-    if data in ("ref_cashok", "ref_daysok"):
+    if data == "ref_cashok":
         try:
-            payout = referrals.claim(uid, "cash" if data == "ref_cashok" else "credit")
+            payout = referrals.claim(uid)
         except referrals.ReferralError as exc:
             await query.answer(str(exc), show_alert=True)
             return
-        # Продлевает сам бот, только пока подписка жива: отключённого админом он не вернёт.
-        if payout["kind"] == "credit" and subscriptions.is_active(db.get_subscription(uid)):
-            try:
-                days = await _extend_by_credit(context.application, payout)
-            except Exception:
-                logger.exception("Бонус №%s не применён", payout["id"])
-                referrals.finish(payout["id"], False)
-                await query.answer("Не получилось, бонус остался у тебя. Попробуй позже.", show_alert=True)
-                return
-            referrals.finish(payout["id"], True)
-            note = f"✅ Подписка продлена на {days} дн.\n\n"
-        else:
-            note = "✅ Заявка отправлена администратору.\n\n"
-            try:
-                await context.bot.send_message(scheduler.OWNER_ID, _payout_text(payout),
-                                               reply_markup=_payout_kb(payout["id"]))
-            except Exception:   # заявка сохранена, владелец увидит её в /ref
-                logger.exception("Владельцу не доставлена заявка №%s", payout["id"])
+        note = "✅ Заявка отправлена администратору.\n\n"
+        try:
+            await context.bot.send_message(scheduler.OWNER_ID, _payout_text(payout),
+                                           reply_markup=_payout_kb(payout["id"]))
+        except Exception:   # заявка сохранена, владелец увидит её в /ref
+            logger.exception("Владельцу не доставлена заявка №%s", payout["id"])
     await query.answer()
     text, kb = ref_view(uid, context.bot.username)
     await _edit_quiet(query, note + text, kb)
@@ -3055,42 +3051,37 @@ async def _close_payout(query, context, uid: int, data: str) -> None:
         await query.answer("Эта заявка уже закрыта", show_alert=True)
         return
     await query.answer("Готово")
-    if done and payout["kind"] == "credit":
-        try:
-            await _extend_by_credit(context.application, payout)   # сообщение человеку уйдёт оттуда
-        except Exception:
-            logger.exception("Бонус №%s не применён", payout["id"])
-            await query.message.reply_text(
-                f"⚠️ Заявка №{payout['id']} закрыта, но продлить не вышло. Продли сам: "
-                f"/grant {payout['telegram_id']} тариф дни (бонус {payout['amount']} ₽)")
-    else:
-        try:
-            await context.bot.send_message(
-                payout["telegram_id"],
-                f"✅ Выплата {payout['amount']} ₽ отправлена. Спасибо, что приглашаешь друзей!" if done
-                else f"❌ Заявка на {payout['amount']} ₽ отклонена, бонус вернулся на баланс: /ref")
-        except Exception:
-            logger.info("Сообщение о выплате не доставлено: %s", payout["telegram_id"])
+    try:
+        await context.bot.send_message(
+            payout["telegram_id"],
+            f"✅ Выплата {payout['amount']} ₽ отправлена. Спасибо, что приглашаешь друзей!" if done
+            else f"❌ Заявка на {payout['amount']} ₽ отклонена, деньги вернулись на баланс: /ref")
+    except Exception:
+        logger.info("Сообщение о выплате не доставлено: %s", payout["telegram_id"])
     await _edit_quiet(query, f"{'✅ Закрыта' if done else '❌ Отклонена'}: №{payout['id']}, "
                              f"{payout['amount']} ₽, {_who(payout['telegram_id'])}", InlineKeyboardMarkup([]))
 
 
 async def cmd_paid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/paid <id> <сумма> — записать полученные деньги."""
+    """/paid <id> <сумма> [скидка] — записать полученные деньги (скидку за друзей подставляет /grant)."""
     if not scheduler.is_owner(update.effective_user.id):
         return
     try:
-        uid, amount = map(int, context.args)
+        uid, amount, *rest = map(int, context.args)
+        (discount,) = rest or (0,)
     except (TypeError, ValueError):
         await update.message.reply_text("Формат: /paid ID сумма\nНапример: /paid 123456789 890")
         return
     try:
-        p = await webapp_server.record_payment(context.application, uid, amount)
+        p = await webapp_server.record_payment(context.application, uid, amount, discount)
     except subscriptions.SubscriptionError as exc:
         await update.message.reply_text(f"❌ {exc}")
         return
-    bonus = (f"\n🤝 Бонус пригласившему {_who(p['referrer'])}: {p['cash']} ₽ деньгами или "
-             f"{p['credit']} ₽ на подписку." if p["referrer"] else "")
+    bonus = ""
+    if p["cash"]:
+        bonus = f"\n🤝 Партнёру {_who(p['referrer'])}: {p['cash']} ₽."
+    elif p["referrer"]:
+        bonus = f"\n🤝 Пригласил {_who(p['referrer'])}: друг пойдёт в его скидку."
     await update.message.reply_text(
         f"✅ Оплата №{p['id']}: {amount} ₽ от {_who(uid)}.{bonus}\n\nОшибся или вернул деньги: /refund {p['id']}")
 
@@ -3113,21 +3104,31 @@ async def cmd_refund(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         "Подписка осталась — отключить её можно в панели.")
 
 
-async def cmd_refrate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/refrate <id> [процент] — личный процент партнёра."""
+async def cmd_partner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/partner <id> [процент|off] — рефералка с выплатами деньгами, назначает только владелец."""
     if not scheduler.is_owner(update.effective_user.id):
         return
     try:
-        uid, percent = int(context.args[0]), int(context.args[1]) if len(context.args) > 1 else None
-        if not 0 < uid < 2 ** 52 or (percent is not None and not 0 <= percent <= 50):
+        uid, *rest = context.args
+        uid, (value,) = int(uid), rest or (str(referrals.PERCENT),)
+        percent = None if value.lower() == "off" else int(value.rstrip("%"))
+        if not 0 < uid < 2 ** 52:
             raise ValueError
-    except (IndexError, TypeError, ValueError):
-        await update.message.reply_text("Формат: /refrate ID процент (от 0 до 50)")
+    except (TypeError, ValueError):
+        await update.message.reply_text("Формат: /partner ID процент (от 1 до 50)\n"
+                                        "Убрать выплаты: /partner ID off")
         return
-    referrals.set_percent(uid, percent)
-    cash, credit = referrals.percents(uid)
-    await update.message.reply_text(f"✅ {_who(uid)}: {cash}% деньгами, {credit}% на подписку. "
-                                    "Действует для новых оплат.")
+    try:
+        notified = await webapp_server.set_partner(context.application, uid, percent)
+    except referrals.ReferralError as exc:
+        await update.message.reply_text(f"❌ {exc}")
+        return
+    await update.message.reply_text(
+        (f"✅ {_who(uid)}: партнёр, {percent}% деньгами с новых оплат.\n"
+         f"Его ссылка: {referrals.link(context.bot.username, uid)}" if percent is not None
+         else f"✅ {_who(uid)}: обычная рефералка со скидкой. Заработанное раньше осталось за ним.")
+        + ("" if notified else "\n⚠️ Сообщение ему не доставлено: пусть нажмёт /start в боте."),
+        disable_web_page_preview=True)
 
 
 # ─── Метрика групп (только админ) ─────────────────────────────────────────────
@@ -3473,9 +3474,9 @@ def main() -> None:
     app.add_handler(CommandHandler("ref", cmd_ref))
     app.add_handler(CommandHandler("paid", cmd_paid))
     app.add_handler(CommandHandler("refund", cmd_refund))
-    app.add_handler(CommandHandler("refrate", cmd_refrate))
+    app.add_handler(CommandHandler("partner", cmd_partner))
     app.add_handler(CallbackQueryHandler(
-        ref_button, pattern=r"^ref_(open|cash|cashok|days|daysok|(paid|rej)_\d{1,15})$"))
+        ref_button, pattern=r"^ref_(open|cash|cashok|(paid|rej)_\d{1,15})$"))
     app.add_handler(CallbackQueryHandler(banner_button, pattern=r"^bn_(open|toggle|pos|when|color|size|click|prev|refresh)_\d+$"))
     app.add_handler(CallbackQueryHandler(metrics_callback, pattern=r"^met_(refresh|text|chart_\d+)$"))
     app.add_handler(CallbackQueryHandler(stats_callback, pattern=r"^stats_period_"))

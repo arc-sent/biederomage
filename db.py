@@ -143,10 +143,11 @@ def init_db() -> None:
                 amount      INTEGER NOT NULL,
                 created_at  INTEGER NOT NULL,
                 referrer_id INTEGER,
-                cash        INTEGER NOT NULL DEFAULT 0,   -- бонус, если выводить деньгами
-                credit      INTEGER NOT NULL DEFAULT 0,   -- бонус, если на свою подписку
+                cash        INTEGER NOT NULL DEFAULT 0,   -- заработок партнёра деньгами
+                credit      INTEGER NOT NULL DEFAULT 0,   -- потолок скидок пригласившему
                 payout_id   INTEGER,
-                cancelled   INTEGER NOT NULL DEFAULT 0
+                cancelled   INTEGER NOT NULL DEFAULT 0,
+                discount    INTEGER NOT NULL DEFAULT 0    -- своя скидка за друзей, ₽
             );
 
             CREATE TABLE IF NOT EXISTS payouts (
@@ -301,6 +302,8 @@ def init_db() -> None:
         # Настройки анимированной плашки «Подписаться» (JSON, см. banner.parse_config).
         if "banner" not in rule_cols:
             conn.execute("ALTER TABLE rules ADD COLUMN banner TEXT")
+        if "discount" not in [r[1] for r in conn.execute("PRAGMA table_info(payments)")]:
+            conn.execute("ALTER TABLE payments ADD COLUMN discount INTEGER NOT NULL DEFAULT 0")
         if "created_at" not in rule_cols:
             conn.execute("ALTER TABLE rules ADD COLUMN created_at INTEGER")
         if "accounts" not in {row[1] for row in conn.execute("PRAGMA table_info(subscriptions)")}:

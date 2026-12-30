@@ -1,4 +1,4 @@
-"""Рефералка: приглашение, скидка, начисления, вывод и записи об оплатах."""
+"""Рефералка: скидка за друзей, партнёры с выплатами, защита от накруток, записи об оплатах."""
 
 import asyncio
 import re
@@ -73,6 +73,24 @@ def _invite(uid=FRIEND, ref=REF):
     assert referrals.bind(uid, ref, scheduler.is_admin)
 
 
+def _partner(uid=REF, percent=15):
+    referrals.set_partner(uid, percent)
+
+
+def _friend(uid=FRIEND, ref=REF, amount=890, age_days=8, group=None):
+    """Живой платящий друг: пришёл по ссылке, оплатил, ролики выходят."""
+    _invite(uid, ref)
+    subscriptions.grant(uid, "main", 30, OWNER)
+    _pay(amount, uid, age_days)
+    _posted(uid, group or uid)
+
+
+def _posted(uid, group):
+    with sqlite3.connect(db.DB_PATH) as conn:
+        conn.execute("INSERT INTO post_history (telegram_id, vk_group_id, tt_video_id, mode, published_at) "
+                     "VALUES (?, ?, 'v', 'rule', ?)", (uid, group, int(time.time())))
+
+
 def _pay(amount, uid=FRIEND, age_days=8):
     p = referrals.record_payment(uid, amount)
     with sqlite3.connect(db.DB_PATH) as conn:
@@ -88,7 +106,7 @@ def test_stranger_from_link_is_bound_and_told_about_discount():
     with pytest.raises(ApplicationHandlerStop):
         asyncio.run(bot.access_gate(upd, SimpleNamespace(bot=tg)))
     assert "скидка 15%" in replies[0] and "по приглашению" in tg.sent[0][1]
-    assert referrals.summary(REF)["invited"] == 1 and referrals.discount(FRIEND) == 15
+    assert referrals.summary(REF)["invited"] == 1 and referrals.is_first_payment(FRIEND)
 
 
 def test_link_right_after_plain_start_still_counts():
@@ -120,19 +138,32 @@ def test_who_cannot_be_bound():
 
 # ─── Начисления ───────────────────────────────────────────────────────────────
 
-def test_reward_only_from_recorded_money():
+def test_partner_reward_only_from_recorded_money():
+    _partner()
     _invite()
     _run(bot.cmd_grant, OWNER, args=[str(FRIEND), "main", "30"])
     assert referrals.summary(REF)["cash"] + referrals.summary(REF)["hold"] == 0
     p = referrals.record_payment(FRIEND, 890)
-    assert (p["cash"], p["credit"]) == (133, 178)
+    assert (p["cash"], p["credit"]) == (133, 0)
     s = referrals.summary(REF)
-    assert (s["cash"], s["hold"], s["paying"]) == (0, 133, 1)   # семь дней ждём
+    assert (s["cash"], s["hold"], s["wait"]) == (0, 133, 1)   # семь дней ждём
     _pay(1890)
     assert referrals.summary(REF)["cash"] == 283
 
 
+def test_ordinary_user_never_gets_cash():
+    _friend(amount=50000)
+    s = referrals.summary(REF)
+    assert (s["cash"], s["hold"], s["percent"]) == (0, 0, 5)
+    text, kb = bot.ref_view(REF, "b")
+    assert "Вывести" not in text + str(kb) and "Твоя скидка сейчас: 5%" in text
+    with pytest.raises(referrals.ReferralError):
+        referrals.claim(REF)
+
+
 def test_no_second_level_and_no_reward_without_referrer():
+    _partner()
+    _partner(FRIEND)
     _invite()
     subscriptions.grant(FRIEND, "main", 30, OWNER)
     _invite(OTHER, FRIEND)
@@ -141,15 +172,133 @@ def test_no_second_level_and_no_reward_without_referrer():
     assert referrals.record_payment(REF, 890)["referrer"] is None
 
 
-def test_discount_is_only_for_first_payment_and_first_month():
+def _q(*args):
+    q = referrals.quote(*args)
+    return q["amount"], q["discount"]
+
+
+def test_first_discount_is_only_for_first_payment_and_first_month():
     _invite()
-    assert referrals.quote(FRIEND, "main", 30) == {"amount": 756, "discount": 15}
-    assert referrals.quote(FRIEND, "main", 90)["amount"] == 890 * 3 - 134
-    assert referrals.quote(OTHER, "main", 30) == {"amount": 890, "discount": 0}
-    p = _pay(756)
-    assert referrals.quote(FRIEND, "main", 30)["amount"] == 890
+    assert _q(FRIEND, "main", 30) == (757, 133)
+    assert _q(FRIEND, "main", 90) == (890 * 3 - 133, 133)
+    assert _q(OTHER, "main", 30) == (890, 0)
+    p = _pay(757)
+    assert _q(FRIEND, "main", 30) == (890, 0)
     referrals.cancel_payment(p["id"])
-    assert referrals.discount(FRIEND) == 15
+    assert referrals.is_first_payment(FRIEND)
+
+
+# ─── Скидка за друзей ─────────────────────────────────────────────────────────
+
+def test_more_friends_bigger_discount_up_to_limit():
+    for i, expected in enumerate((5, 10, 15, 20, 20, 20)):
+        _friend(5000 + i)
+        assert referrals.own_discount(REF)[0] == expected
+    assert _q(REF, "main", 30) == (712, 178)
+    assert _q(REF, "main", 90) == (890 * 3 - 178, 178)   # только на один месяц
+
+
+def test_discount_is_spent_and_runs_out():
+    _friend()                                            # 20% от 890 = 178 ₽
+    assert referrals.quote(REF, "main", 30)["own"] == 44
+    for left in (134, 90, 46, 2):
+        app = SimpleNamespace(bot=_Bot(), job_queue=FakeJobQueue())
+        asyncio.run(webapp_server.grant_and_notify(app, REF, "main", 30, OWNER, None, 846))
+        assert referrals.own_discount(REF) == (5, left)
+    assert _q(REF, "main", 30) == (888, 2)
+    _pay(890)                                            # друг заплатил снова
+    assert _q(REF, "main", 30) == (846, 44)
+
+
+def test_full_price_paid_does_not_spend_discount():
+    _friend()
+    app = SimpleNamespace(bot=_Bot(), job_queue=FakeJobQueue())
+    asyncio.run(webapp_server.grant_and_notify(app, REF, "main", 30, OWNER, None, 890))
+    assert referrals.own_discount(REF) == (5, 178)
+
+
+def test_cancelled_payment_returns_spent_discount():
+    _friend()
+    p = referrals.record_payment(REF, 801, 89)
+    assert referrals.own_discount(REF)[1] == 89
+    referrals.cancel_payment(p["id"])
+    assert referrals.own_discount(REF)[1] == 178
+
+
+# ─── Накрутки ─────────────────────────────────────────────────────────────────
+
+def test_friend_does_not_count_until_paid_aged_and_posting():
+    _invite()
+    assert referrals.friends(REF)["idle"] == [FRIEND]
+    subscriptions.grant(FRIEND, "trial", 3, OWNER)
+    _posted(FRIEND, 55)
+    assert referrals.friends(REF)["idle"] == [FRIEND]    # пробный — не друг
+    _pay(890, age_days=1)
+    assert referrals.friends(REF)["wait"] == [FRIEND]    # неделя не прошла
+    _pay(890, age_days=8)
+    assert referrals.friends(REF)["active"] == [FRIEND]
+    subscriptions.revoke(FRIEND)
+    assert referrals.friends(REF)["idle"] == [FRIEND] and referrals.own_discount(REF)[0] == 0
+
+
+def test_paid_friend_without_posts_waits():
+    _invite()
+    subscriptions.grant(FRIEND, "main", 30, OWNER)
+    _pay(890)
+    assert referrals.friends(REF)["wait"] == [FRIEND]
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_second_account_with_same_group_is_not_counted(sign):
+    _posted(REF, 777)
+    _friend(group=777 * sign)
+    assert referrals.friends(REF)["cheat"] == [FRIEND]
+    assert referrals.own_discount(REF) == (0, 0)
+    assert "Не засчитаны" in bot.ref_view(REF, "b")[0]
+    q = referrals.quote(FRIEND, "main", 30)
+    assert q["discount"] == 0 and str(REF) in q["warning"]
+
+
+def test_no_first_discount_for_second_account_seen_on_trial():
+    _posted(REF, 777)
+    _invite()
+    subscriptions.grant(FRIEND, "trial", 3, OWNER)
+    _posted(FRIEND, 777)
+    assert _q(FRIEND, "main", 30) == (890, 0)
+    assert "похоже на тот же человек" in _run(bot.cmd_grant, OWNER, args=[str(FRIEND), "main", "30"])[0][0]
+
+
+def test_partner_gets_nothing_for_second_account():
+    _partner()
+    _posted(REF, 777)
+    _friend(group=777, amount=10000)
+    s = referrals.summary(REF)
+    assert (s["cash"], s["hold"], s["cheat"]) == (0, 0, 1)
+    with pytest.raises(referrals.ReferralError):
+        referrals.claim(REF)
+
+
+@pytest.mark.parametrize("mine", ["start", "main", "net"])
+@pytest.mark.parametrize("fake", ["start", "main", "net"])
+@pytest.mark.parametrize("count", [1, 3, 5, 10])
+def test_paying_for_fake_friends_never_pays_off(mine, fake, count):
+    """Даже с разными группами VK накрутка дороже полученной скидки за всё время."""
+    subscriptions.grant(REF, mine, 1, OWNER)
+    spent = 0
+    for i in range(count):
+        uid = 5000 + i
+        _invite(uid)
+        price = referrals.quote(uid, fake, 30)["amount"]
+        subscriptions.grant(uid, fake, 30, OWNER)
+        _pay(price, uid)
+        _posted(uid, uid)
+        spent += price
+    saved = 0
+    for _ in range(30):
+        q = referrals.quote(REF, mine, 30)
+        referrals.record_payment(REF, q["amount"], q["own"])
+        saved += q["discount"]
+    assert 0 < saved <= spent * 0.2
 
 
 def test_quote_for_extra_account_plan_change_and_trial():
@@ -163,26 +312,43 @@ def test_quote_for_extra_account_plan_change_and_trial():
     assert referrals.quote(OTHER, "main", 30)["amount"] == 890
 
 
-def test_personal_percent():
-    _invite()
-    out, _ = _run(bot.cmd_refrate, OWNER, args=[str(REF), "25"])
-    assert "25% деньгами, 25% на подписку" in out[0]
-    assert _pay(1000)["cash"] == 250
-    _run(bot.cmd_refrate, OWNER, args=[str(REF)])
-    assert referrals.percents(REF) == (15, 20)
-    for bad in (["1", "51"], ["1", "-1"], ["x"], []):
-        assert "Формат" in _run(bot.cmd_refrate, OWNER, args=bad)[0][0]
+# ─── Партнёры ─────────────────────────────────────────────────────────────────
+
+def test_owner_appoints_and_removes_partner():
+    out, sent = _run(bot.cmd_partner, OWNER, args=[str(REF), "25"])
+    assert "партнёр, 25%" in out[0] and f"ref_{REF}" in out[0]
+    assert sent[0][0] == REF and "25% деньгами" in sent[0][1]
+    _friend(amount=1000)
+    assert referrals.summary(REF)["cash"] == 250 and referrals.own_discount(REF) == (0, 0)
+    assert "обычная рефералка" in _run(bot.cmd_partner, OWNER, args=[str(REF), "off"])[0][0]
+    assert referrals.summary(REF)["cash"] == 250         # заработанное осталось
+    assert referrals.record_payment(FRIEND, 1000)["cash"] == 0
+    _run(bot.cmd_partner, OWNER, args=[str(REF)])
+    assert referrals.partner_percent(REF) == 15
+    for bad in (["1", "51"], ["1", "0"], ["1", "-1"], ["x"], [], ["1", "2", "3"], [str(OWNER), "10"]):
+        assert re.search("Формат|❌", _run(bot.cmd_partner, OWNER, args=bad)[0][0])
+    assert referrals.partner_percent(1) is None
+
+
+def test_partner_without_subscription_works():
+    _run(bot.cmd_partner, OWNER, args=["4004", "20"])
+    assert referrals.bind(FRIEND, 4004, scheduler.is_admin)
+    asyncio.run(bot.access_gate(_update(4004, "/ref")[0], SimpleNamespace(bot=_Bot())))
+    with pytest.raises(ApplicationHandlerStop):
+        asyncio.run(bot.access_gate(_update(4004, "/status")[0], SimpleNamespace(bot=_Bot())))
+    assert "Ты партнёр: 20%" in _run(bot.cmd_ref, 4004)[0][0]
 
 
 def test_default_settings():
-    assert (referrals.PERCENT, referrals.CREDIT_PERCENT, referrals.DISCOUNT_PERCENT,
-            referrals.MIN_PAYOUT, referrals.HOLD_DAYS) == (15, 20, 15, 1000, 7)
+    assert (referrals.PERCENT, referrals.STEP_PERCENT, referrals.MAX_PERCENT, referrals.BUDGET_PERCENT,
+            referrals.DISCOUNT_PERCENT, referrals.MIN_PAYOUT, referrals.HOLD_DAYS) == (15, 5, 20, 20, 15, 1000, 7)
     assert [p.price for p in subscriptions.PLANS.values()] == [0, 450, 890, 1890]
 
 
 # ─── Вывод ────────────────────────────────────────────────────────────────────
 
 def test_cash_payout_is_requested_once_and_paid():
+    _partner()
     _invite()
     _pay(6000)
     assert "Вывести 900" not in str(bot.ref_view(REF, "b")[1])
@@ -201,64 +367,24 @@ def test_cash_payout_is_requested_once_and_paid():
 
 
 def test_rejected_payout_returns_bonus():
+    _partner()
     _invite()
     _pay(10000)
-    pid = referrals.claim(REF, "cash")["id"]
+    pid = referrals.claim(REF)["id"]
     assert referrals.summary(REF)["requested"] == 1500
     _run(bot.ref_button, OWNER, data=f"ref_rej_{pid}")
     s = referrals.summary(REF)
-    assert (s["cash"], s["credit"], s["requested"], s["paid"]) == (1500, 2000, 0, 0)
+    assert (s["cash"], s["requested"], s["paid"]) == (1500, 0, 0)
 
 
 @pytest.mark.parametrize("uid", [REF, 8, FRIEND])
 def test_only_owner_closes_payouts(uid):
+    _partner()
     _invite()
     _pay(10000)
-    pid = referrals.claim(REF, "cash")["id"]
+    pid = referrals.claim(REF)["id"]
     assert _run(bot.ref_button, uid, data=f"ref_paid_{pid}")[0] == ["Недоступно"]
     assert len(referrals.pending_payouts()) == 1
-
-
-def test_five_friends_cover_own_month():
-    for i in range(5):
-        _invite(5000 + i)
-        _pay(890, 5000 + i)
-    before = db.get_subscription(REF)["expires_at"]
-    out, sent = _run(bot.ref_button, REF, data="ref_daysok")
-    assert "продлена на 30 дн" in out[-1]
-    assert db.get_subscription(REF)["expires_at"] - before == 30 * DAY
-    assert referrals.summary(REF)["cash"] == 0 and OWNER not in [c for c, _ in sent]
-    assert "не хватает" in _run(bot.ref_button, REF, data="ref_daysok")[0][0]
-
-
-def test_failed_extension_keeps_bonus(monkeypatch):
-    _invite()
-    _pay(5000)
-
-    async def broken(*a, **k):
-        raise RuntimeError
-    monkeypatch.setattr(webapp_server, "grant_and_notify", broken)
-    assert "бонус остался" in _run(bot.ref_button, REF, data="ref_daysok")[0][0]
-    assert referrals.summary(REF)["credit"] == 1000
-
-
-def test_revoked_user_cannot_return_by_bonus_without_owner():
-    _invite()
-    _pay(5000)
-    subscriptions.revoke(REF)
-    _, sent = _run(bot.ref_button, REF, data="ref_daysok")
-    assert sent[0][0] == OWNER and not subscriptions.is_active(db.get_subscription(REF))
-    _run(bot.ref_button, OWNER, data=f"ref_paid_{referrals.pending_payouts()[0]['id']}")
-    assert subscriptions.is_active(db.get_subscription(REF))
-
-
-def test_trial_has_no_price_so_bonus_waits():
-    subscriptions.grant(OTHER, "trial", 3, OWNER)
-    _invite(FRIEND, OTHER)
-    _pay(5000)
-    assert referrals.credit_days(OTHER, 1000) == 0
-    with pytest.raises(referrals.ReferralError):
-        referrals.claim(OTHER, "credit")
 
 
 # ─── Доступ ───────────────────────────────────────────────────────────────────
@@ -287,14 +413,15 @@ def test_stranger_cannot_open_referral():
 def test_money_commands_are_owner_only(uid):
     p = _pay(100, REF)
     for handler, args in ((bot.cmd_paid, [str(REF), "5"]), (bot.cmd_refund, [str(p["id"])]),
-                          (bot.cmd_refrate, [str(uid), "50"])):
+                          (bot.cmd_partner, [str(uid), "50"])):
         assert _run(handler, uid, args=args) == ([], [])
-    assert len(referrals.get_payments(REF)) == 1 and referrals.percents(uid) == (15, 20)
+    assert len(referrals.get_payments(REF)) == 1 and referrals.partner_percent(uid) is None
 
 
 # ─── Команды владельца и панель ───────────────────────────────────────────────
 
 def test_paid_and_refund_commands():
+    _partner()
     _invite()
     out, sent = _run(bot.cmd_paid, OWNER, args=[str(FRIEND), "890"])
     assert "133 ₽" in out[0] and sent[0][0] == REF
@@ -308,20 +435,22 @@ def test_paid_and_refund_commands():
 
 
 def test_refund_after_payout_is_refused():
+    _partner()
     _invite()
     p = _pay(10000)
-    referrals.claim(REF, "cash")
+    referrals.claim(REF)
     assert "уже выведен" in _run(bot.cmd_refund, OWNER, args=[str(p["id"])])[0][0]
 
 
 def test_grant_suggests_price_and_owner_sees_partners():
     _invite()
     out, _ = _run(bot.cmd_grant, OWNER, args=[str(FRIEND), "main", "30"])
-    assert f"/paid {FRIEND} 756" in out[0]
+    assert f"/paid {FRIEND} 757" in out[0] and "скидка 133 ₽" in out[0]
+    _partner()
     _pay(10000)
-    referrals.claim(REF, "cash")
+    referrals.claim(REF)
     out, _ = _run(bot.cmd_ref, OWNER)
-    assert "пришло 1, платят 1, должен 1500 ₽" in out[0] and "Вывод №" in out[1]
+    assert "партнёр 15%, должен 1500 ₽" in out[0] and "Пришло 1, засчитано 0" in out[0] and "Вывод №" in out[1]
 
 
 @pytest.mark.parametrize("amount", ["890", -1, 1.5, True, 10**9, None])
@@ -335,15 +464,34 @@ def test_bad_amount_does_not_grant(amount):
 def test_panel_records_payment_and_quotes():
     from test_webapp import call
     _invite()
+    _partner()
     path = f"/api/users/{FRIEND}"
     quote, bad, grant, user = call(
         ("GET", path + "/quote?plan=main&days=30&accounts=1", None),
         ("GET", path + "/quote?plan=main&days=x&accounts=1", None),
-        ("POST", path + "/subscription", {"plan": "main", "days": 30, "accounts": 1, "amount": 756}),
+        ("POST", path + "/subscription", {"plan": "main", "days": 30, "accounts": 1, "amount": 757}),
         ("GET", path, None))
-    assert quote == (200, {"amount": 756, "discount": 15}) and bad[0] == 400 and grant[0] == 200
-    assert user[1]["payments"][0]["amount"] == 756
+    assert quote == (200, {"amount": 757, "full": 890, "discount": 133, "own": 0, "warning": ""}) and bad[0] == 400 and grant[0] == 200
+    assert user[1]["payments"][0]["amount"] == 757
     assert referrals.summary(REF)["hold"] == 113
+
+
+def test_panel_manages_partner():
+    from test_webapp import call
+    path = f"/api/users/{REF}"
+    ok, bad, text, user, off, admin = call(
+        ("POST", path + "/partner", {"percent": 20}), ("POST", path + "/partner", {"percent": 99}),
+        ("POST", path + "/partner", {"percent": "20"}), ("GET", path, None),
+        ("POST", path + "/partner", {"percent": None}), ("POST", f"/api/users/{OWNER}/partner", {"percent": 20}))
+    assert ok[0] == off[0] == 200 and bad[0] == text[0] == admin[0] == 400
+    assert user[1]["referral"]["partner"] == 20 and referrals.partner_percent(REF) is None
+
+
+def test_payments_table_gets_discount_column():
+    with sqlite3.connect(db.DB_PATH) as conn:
+        conn.execute("ALTER TABLE payments DROP COLUMN discount")
+    db.init_db()
+    assert referrals.record_payment(REF, 100, 10)["id"]
 
 
 def test_old_database_is_migrated():

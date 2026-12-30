@@ -53,7 +53,9 @@ services:
       - BANNER_FAST=${BANNER_FAST:-1}
       # Рефералка: проценты деньгами / на свою подписку, скидка другу, минимум вывода (₽), задержка (дни).
       - REF_PERCENT=${REF_PERCENT:-15}
-      - REF_CREDIT_PERCENT=${REF_CREDIT_PERCENT:-20}
+      - REF_STEP_PERCENT=${REF_STEP_PERCENT:-5}
+      - REF_MAX_PERCENT=${REF_MAX_PERCENT:-20}
+      - REF_BUDGET_PERCENT=${REF_BUDGET_PERCENT:-20}
       - REF_DISCOUNT_PERCENT=${REF_DISCOUNT_PERCENT:-15}
       - REF_MIN_PAYOUT=${REF_MIN_PAYOUT:-1000}
       - REF_HOLD_DAYS=${REF_HOLD_DAYS:-7}

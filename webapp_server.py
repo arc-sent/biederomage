@@ -84,7 +84,7 @@ async def _guard(request, handler):
         else:
             exc.headers.update(_HEADERS)
             raise
-    except subscriptions.SubscriptionError as exc:
+    except (subscriptions.SubscriptionError, referrals.ReferralError) as exc:
         response = _error(str(exc), 400)
     except Exception:
         logger.exception("Панель: ошибка %s %s", request.method, request.path)
@@ -173,6 +173,8 @@ def _details(uid: int, access) -> dict | None:
                for s in db.get_sources(uid)]
     return {**user, "days": [{"day": d, "posts": n} for d, n in per_day.items()],
             "group_list": groups, "source_list": sources,
+            "referral": {**referrals.summary(uid), "referrer": referrals.referrer_of(uid),
+                         "twins": referrals.shared_with(uid), "default_percent": referrals.PERCENT},
             "payments": [{"id": p["id"], "at": p["created_at"], "amount": p["amount"],
                           "cancelled": bool(p["cancelled"])} for p in referrals.get_payments(uid)],
             "error_reasons": metrics.error_series(7, now, uid)["reasons"]}
@@ -203,9 +205,11 @@ async def grant_and_notify(tg_app, uid: int, plan: str, days: int, admin_id: int
                            accounts: int | None = None, amount: int = 0):
     """Общая выдача для панели и /grant: запись, план публикаций, сообщение пользователю.
 
-    amount — сколько рублей получено (0 — ничего): с них начисляется бонус пригласившему.
+    amount — сколько рублей получено (0 — ничего): с них считается доля пригласившего.
     Возвращает (подписка, доставлено ли сообщение)."""
     referrals.check_amount(amount)
+    quote = referrals.quote(uid, plan, max(0, days), accounts) \
+        if amount and isinstance(days, int) and isinstance(accounts, (int, type(None))) else None
     result = subscriptions.grant(uid, plan, days, admin_id, accounts)
     sub = result["sub"]
     logger.info("Подписка: %s → %s, %s дн, аккаунтов %s (админ %s)",
@@ -218,7 +222,8 @@ async def grant_and_notify(tg_app, uid: int, plan: str, days: int, admin_id: int
         f"роликов в день на группу: до {scheduler.day_limit(uid)}.\n\n"
         "Нажми /start, чтобы открыть меню.")
     if amount:
-        await record_payment(tg_app, uid, amount)
+        # Скидку за друзей списываем, только если её и правда дали.
+        await record_payment(tg_app, uid, amount, min(quote["own"], max(0, quote["full"] - amount)))
     try:
         await scheduler.plan_user(tg_app.job_queue, uid, reset=result["shrunk"])
     except Exception:
@@ -226,16 +231,39 @@ async def grant_and_notify(tg_app, uid: int, plan: str, days: int, admin_id: int
     return sub, notified
 
 
-async def record_payment(tg_app, uid: int, amount: int) -> dict:
-    """Записать полученные деньги и сообщить пригласившему о бонусе (кто оплатил — не говорим)."""
-    payment = referrals.record_payment(uid, amount)
+async def record_payment(tg_app, uid: int, amount: int, discount: int = 0) -> dict:
+    """Записать полученные деньги и сообщить пригласившему (кто оплатил — не говорим)."""
+    payment = referrals.record_payment(uid, amount, discount)
     logger.info("Оплата №%s: %s, %s ₽", payment["id"], uid, amount)
     if payment["cash"]:
         await _notify(tg_app, payment["referrer"],
-                      f"🤝 Твой друг оплатил подписку: тебе +{payment['cash']} ₽ деньгами или "
-                      f"{payment['credit']} ₽ на свою подписку. Забрать можно через "
+                      f"🤝 Твой друг оплатил подписку: тебе +{payment['cash']} ₽. Забрать можно через "
                       f"{referrals.HOLD_DAYS} дн.: /ref")
+    elif payment["referrer"]:
+        await _notify(tg_app, payment["referrer"],
+                      f"🤝 Твой друг оплатил подписку. Через {referrals.HOLD_DAYS} дн. он начнёт давать "
+                      "тебе скидку: /ref")
     return payment
+
+
+async def set_partner(tg_app, uid: int, percent: int | None) -> bool:
+    """Назначить партнёра с выплатами (None — убрать) и сообщить ему. Вернуть, дошло ли сообщение."""
+    if percent is not None and scheduler.is_admin(uid):
+        raise referrals.ReferralError("Админу партнёрская ссылка не нужна.")
+    referrals.set_partner(uid, percent)
+    logger.info("Партнёр %s: %s", uid, percent)
+    if percent is None:
+        text = "🤝 Партнёрские выплаты отключены. Уже заработанное осталось за тобой: /ref"
+    else:
+        text = (f"🤝 Тебе открыта партнёрская программа: {percent}% деньгами с каждой оплаты тех, кто "
+                f"придёт по твоей ссылке:\n{referrals.link(tg_app.bot.username, uid)}\n\nЗаработок: /ref")
+    return await _notify(tg_app, uid, text)
+
+
+async def _partner(request):
+    percent = (await _body(request)).get("percent")
+    notified = await set_partner(request.app["tg_app"], _user_id(request), percent)
+    return web.json_response({"ok": True, "notified": notified})
 
 
 async def _notify(tg_app, uid: int, text: str) -> bool:
@@ -328,6 +356,7 @@ def make_app(tg_app, token: str, access) -> web.Application:
         web.get(r"/api/users/{id:\d{1,15}}/quote", _quote),
         web.post(r"/api/users/{id:\d{1,15}}/subscription", _grant),
         web.delete(r"/api/users/{id:\d{1,15}}/subscription", _revoke),
+        web.post(r"/api/users/{id:\d{1,15}}/partner", _partner),
         web.post(r"/api/users/{id:\d{1,15}}/report", _report),
     ])
     return app
