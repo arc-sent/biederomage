@@ -43,6 +43,10 @@ class _Chat:
     async def send_message(self, chat, text, **kw):
         self.owner.append((chat, text))
 
+    async def _handle(self, upd, ctx, data):
+        if data == "terms_ok":
+            await bot.terms_button(upd, ctx)
+
     def send(self, text=None, data=None):
         """True — апдейт дошёл до обычных обработчиков."""
         async def answer(text=None, show_alert=False):
@@ -60,8 +64,7 @@ class _Chat:
                 await bot.access_gate(upd, ctx)
             except ApplicationHandlerStop:
                 return False
-            if data == "terms_ok":
-                await bot.terms_button(upd, ctx)
+            await self._handle(upd, ctx, data)
             return True
         self.out = []
         return asyncio.run(go())

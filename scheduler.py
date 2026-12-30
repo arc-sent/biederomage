@@ -1107,9 +1107,9 @@ async def subscription_reminder_job(context) -> None:
         date = f"{datetime.fromtimestamp(sub['expires_at'], MOSCOW_TZ):%d.%m.%Y}"
         if left <= 0 and sub["notified"] < 2:
             level, text = 2, ("⛔ Подписка закончилась, публикации остановлены. Группы и правила "
-                              "сохранены — после продления всё продолжится.")
+                              "сохранены — после продления всё продолжится: /plans")
         elif 0 < left <= subscriptions.WARN_DAYS * 86400 and sub["notified"] < 1:
-            level, text = 1, f"⏳ Подписка заканчивается {date}. Чтобы публикации не встали, продли её."
+            level, text = 1, f"⏳ Подписка заканчивается {date}. Чтобы публикации не встали, продли её: /plans"
         else:
             continue
         db.set_subscription_notified(uid, level)

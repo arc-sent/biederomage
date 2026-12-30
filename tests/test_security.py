@@ -96,6 +96,8 @@ def test_every_id_button_is_covered_by_owner_check():
     free |= {p for p in prefixes if p.startswith("mix_")}
     # ref_paid_/ref_rej_ — только владельцу бота: test_referrals.py
     free |= {p for p in prefixes if p.startswith("ref_")}
+    # plan_ — код тарифа из subscriptions.PLANS, а не запись: test_plans.py
+    free |= {p for p in prefixes if p.startswith("plan_")}
     known = {p for ps in OWNED.values() for p in ps}
     assert prefixes - free <= known, prefixes - free - known
 

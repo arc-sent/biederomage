@@ -112,14 +112,16 @@ BTN_PROCESS = "⚙️ Обработка"
 BTN_METRICS = "📊 Метрика"
 BTN_USERS = "🎫 Пользователи"
 BTN_REF = "🤝 Пригласить друга"
+BTN_PLANS = "💳 Тарифы"
 MENU_BUTTON_TEXTS = [BTN_ACCOUNTS, BTN_GROUPS, BTN_SOURCES, BTN_RULES, BTN_STATUS,
-                     BTN_STATS, BTN_TEMPLATES, BTN_NOTIFY, BTN_PROCESS, BTN_METRICS, BTN_USERS, BTN_REF]
+                     BTN_STATS, BTN_TEMPLATES, BTN_NOTIFY, BTN_PROCESS, BTN_METRICS, BTN_USERS, BTN_REF,
+                     BTN_PLANS]
 
 
 def main_keyboard(telegram_id: int | None = None) -> ReplyKeyboardMarkup:
     """Постоянное меню. «Обработка» и «Метрика» — только владельцу (ADMIN_IDS)."""
     rows = [[BTN_ACCOUNTS, BTN_GROUPS], [BTN_SOURCES, BTN_RULES],
-            [BTN_STATUS, BTN_STATS], [BTN_TEMPLATES, BTN_NOTIFY], [BTN_REF]]
+            [BTN_STATUS, BTN_STATS], [BTN_TEMPLATES, BTN_NOTIFY], [BTN_PLANS, BTN_REF]]
     if telegram_id is not None and _is_admin(telegram_id):
         rows.append([BTN_PROCESS, BTN_METRICS])
     if telegram_id is not None and scheduler.is_owner(telegram_id):
@@ -204,6 +206,8 @@ async def main_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await cmd_users(update, context)
     elif text == BTN_REF:
         await cmd_ref(update, context)
+    elif text == BTN_PLANS:
+        await cmd_plans(update, context)
 
 
 # ─── Аккаунт VK (токен) ──────────────────────────────────────────────────────
@@ -2600,7 +2604,7 @@ async def _reply_denied(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     _denied_replied[user.id] = now
     if expired:
         await message.reply_text("⛔ Подписка закончилась. Группы и правила сохранены — "
-                                 "после продления всё продолжится.")
+                                 "после продления всё продолжится.", reply_markup=_plans_button())
         return
     await _request_access(message, user, context.bot, is_new)
 
@@ -2610,9 +2614,9 @@ async def _request_access(message, user, tg_bot, notify_owner: bool) -> None:
     invited = referrals.is_first_payment(user.id)
     await message.reply_text(
         f"Доступ к боту — по подписке, её выдаёт администратор.\nТвой ID: {user.id}\n\n"
-        "Запрос отправлен. Когда доступ откроют, придёт сообщение."
+        "Запрос отправлен. Когда доступ откроют, придёт сообщение.\n\n" + _plan_lines()
         + (f"\n\n🎁 Ты пришёл по приглашению: скидка {referrals.DISCOUNT_PERCENT}% на первый месяц."
-           if invited else ""))
+           if invited else ""), reply_markup=_plans_button())
     if notify_owner:
         who = f"{user.full_name}" + (f" (@{user.username})" if user.username else "")
         try:
@@ -2639,6 +2643,17 @@ def _wants_referral(update: Update) -> bool:
     return text == BTN_REF or text.split("@")[0] == "/ref"
 
 
+def _wants_plans(update: Update) -> bool:
+    """Тарифы и заявка на подписку доступны и без подписки (в личном чате)."""
+    query, message = getattr(update, "callback_query", None), getattr(update, "message", None)
+    if getattr(getattr(update, "effective_chat", None), "type", None) != "private":
+        return False
+    if query:
+        return (query.data or "").startswith("plan_")
+    text = (getattr(message, "text", None) or "").strip()
+    return text == BTN_PLANS or text.split("@")[0] == "/plans"
+
+
 # ─── Пользовательское соглашение (terms.py) ───────────────────────────────────
 
 _terms_shown: dict[int, float] = {}   # когда последний раз показали тому, у кого нет доступа
@@ -2652,7 +2667,8 @@ async def _ask_terms(update: Update) -> bool:
     message = getattr(update, "message", None)
     if not user or _is_admin(user.id) or (query and query.data == "terms_ok") or terms.accepted_at(user.id):
         return False
-    if not _is_allowed(user.id) and not (_wants_referral(update) and referrals.can_invite(user.id)):
+    if (not _is_allowed(user.id) and not _wants_plans(update)
+            and not (_wants_referral(update) and referrals.can_invite(user.id))):
         chat = getattr(update, "effective_chat", None)
         if (db.get_subscription(user.id) or not message or not chat or chat.type != "private"
                 or not (message.text or "").startswith("/start")):
@@ -2685,7 +2701,7 @@ async def terms_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if _is_allowed(user.id):
         await _welcome(query.message, user.id)
     elif referrals.can_invite(user.id):
-        await query.message.reply_text("Приглашения и заработок: /ref")
+        await query.message.reply_text("Тарифы и продление: /plans\nПриглашения и заработок: /ref")
     else:
         await _request_access(query.message, user, context.bot, True)
 
@@ -2716,6 +2732,8 @@ async def access_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         logger.warning("Чужая или удалённая запись: telegram_id=%s кнопка=%r", user.id, query.data)
         await query.answer("Не найдено — открой список заново", show_alert=True)
         raise ApplicationHandlerStop
+    if user and _wants_plans(update):
+        return   # соглашение к этому месту уже принято (_ask_terms)
     if user and _wants_referral(update) and referrals.can_invite(user.id):
         return   # подписка кончилась или это партнёр без подписки: заработанное забрать можно
     logger.info("Доступ закрыт для telegram_id=%s", user.id if user else None)
@@ -2988,6 +3006,112 @@ async def cmd_grant(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         f"✅ {uid}: «{subscriptions.plan_title(plan)}» до {until}, VK-аккаунтов: {sub['accounts']}.{price}"
         + ("" if notified else "\n⚠️ Сообщение ему не доставлено: пусть нажмёт /start в боте."))
+
+
+# ─── Тарифы и заявка на подписку ─────────────────────────────────────────────
+# Денег бот не принимает: заявка уходит владельцу, он берёт оплату и выдаёт подписку сам.
+
+PLAN_DAYS = 30
+_plan_asked: dict[tuple[int, str], float] = {}   # (кто, тариф) → когда передали заявку
+
+
+def _paid_plans() -> dict:
+    return {code: p for code, p in subscriptions.PLANS.items() if p.price}
+
+
+def _plan_lines() -> str:
+    return "💳 Тарифы за 30 дней:\n" + "\n".join(
+        f"• {p.title}: {p.price} ₽ — групп до {p.max_groups}, до {p.videos_per_day} роликов в день на группу"
+        for p in _paid_plans().values())
+
+
+def _plans_button() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("💳 Выбрать тариф", callback_data="plan_list")]])
+
+
+def plans_view(telegram_id: int) -> tuple[str, InlineKeyboardMarkup | None]:
+    sub, lines = db.get_subscription(telegram_id), []
+    if subscriptions.is_active(sub):
+        left = max(1, int((sub["expires_at"] - time.time()) // 86400))
+        lines.append(f"🎫 У тебя «{subscriptions.plan_title(sub['plan'])}» до {_fmt_ts(sub['expires_at'])[:10]}, "
+                     f"осталось {left} дн. VK-аккаунтов оплачено: {sub['accounts']}.")
+    elif sub:
+        lines.append("⛔ Подписка закончилась. Группы и правила сохранены.")
+    lines += [_plan_lines(), "Лимит групп — на один VK-аккаунт. Каждый следующий аккаунт — ещё одна цена тарифа.",
+              "Выбери тариф, и я посчитаю точную сумму с твоей скидкой."]
+    if _is_admin(telegram_id):
+        return "\n\n".join(lines[:-1]), None
+    current = sub["plan"] if sub else None
+    return "\n\n".join(lines), InlineKeyboardMarkup([[InlineKeyboardButton(
+        f"{'✅ ' if code == current else ''}{p.title} · {p.price} ₽", callback_data=f"plan_pick_{code}")]
+        for code, p in _paid_plans().items()])
+
+
+def _plan_offer(telegram_id: int, code: str) -> tuple[str, dict]:
+    """(что покупает человек и за сколько, расчёт)."""
+    sub, plan = db.get_subscription(telegram_id), subscriptions.PLANS[code]
+    quote = referrals.quote(telegram_id, code, PLAN_DAYS)
+    accounts = sub["accounts"] if sub else 1
+    text = f"«{plan.title}», {PLAN_DAYS} дн." + (f", VK-аккаунтов: {accounts}" if accounts > 1 else "")
+    changes = subscriptions.is_active(sub) and sub["plan"] != code and subscriptions.PLANS.get(sub["plan"])
+    if not quote["amount"]:
+        text += "\n💰 Сумму уточнит администратор: у тебя ещё оплачен более дорогой тариф."
+        return text, quote
+    text += f"\n💰 К оплате: {quote['amount']} ₽"
+    if quote["discount"]:
+        text += f" (скидка {quote['discount']} ₽ уже учтена)"
+    if changes and changes.price:
+        text += "\nТариф сменится сразу, поэтому в сумме учтены и оставшиеся дни."
+    return text, quote
+
+
+async def cmd_plans(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    text, kb = plans_view(update.effective_user.id)
+    await update.message.reply_text(text, reply_markup=kb)
+
+
+async def plan_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query, user = update.callback_query, update.effective_user
+    if query.data == "plan_list":
+        await query.answer()
+        await _edit_quiet(query, *plans_view(user.id))
+        return
+    action, code = query.data.removeprefix("plan_").split("_", 1)
+    if code not in _paid_plans() or _is_admin(user.id):
+        await query.answer("Такого тарифа нет", show_alert=True)
+        return
+    text, quote = _plan_offer(user.id, code)
+    back = [InlineKeyboardButton("⬅️ Тарифы", callback_data="plan_list")]
+    if action == "pick":
+        await query.answer()
+        await _edit_quiet(query, f"{text}\n\nОтправь заявку: администратор напишет, как оплатить, "
+                                 "и включит подписку.",
+                          InlineKeyboardMarkup([[InlineKeyboardButton("📨 Отправить заявку",
+                                                                      callback_data=f"plan_ask_{code}")], back]))
+        return
+    if time.monotonic() - _plan_asked.get((user.id, code), -1e9) < 3600:
+        await query.answer("Заявка уже отправлена. Дождись ответа.", show_alert=True)
+        return
+    sub = db.get_subscription(user.id)
+    now = (f"Сейчас: «{subscriptions.plan_title(sub['plan'])}» до {_fmt_ts(sub['expires_at'])[:10]}"
+           if sub else "Подписки ещё не было")
+    who = f"{user.full_name}" + (f" (@{user.username})" if user.username else "")
+    try:
+        await context.bot.send_message(
+            scheduler.OWNER_ID,
+            f"💳 Заявка на подписку\n{who}\nID: {user.id}\n{now}\n\nХочет: {text}"
+            + (f"\n⚠️ {quote['warning']}" if quote["warning"] else "")
+            + f"\n\nКогда получишь деньги: /grant {user.id} {code} {PLAN_DAYS}\n"
+              "или выдай в панели и впиши сумму.",
+            reply_markup=_users_button("Открыть в панели", user.id))
+    except Exception:
+        logger.exception("Заявка на подписку не доставлена владельцу")
+        await query.answer("Не получилось отправить. Попробуй позже.", show_alert=True)
+        return
+    _plan_asked[(user.id, code)] = time.monotonic()
+    await query.answer("✅ Заявка отправлена")
+    await _edit_quiet(query, f"✅ Заявка отправлена\n\n{text}\n\nАдминистратор напишет, как оплатить.",
+                      InlineKeyboardMarkup([back]))
 
 
 # ─── Рефералка (referrals.py) ─────────────────────────────────────────────────
@@ -3551,6 +3675,8 @@ def main() -> None:
     app.add_handler(CommandHandler("modes", cmd_modes))
     app.add_handler(CommandHandler("ref", cmd_ref))
     app.add_handler(CommandHandler("terms", cmd_terms))
+    app.add_handler(CommandHandler("plans", cmd_plans))
+    app.add_handler(CallbackQueryHandler(plan_button, pattern=r"^plan_(list|(pick|ask)_[a-z]+)$"))
     app.add_handler(CallbackQueryHandler(terms_button, pattern=r"^terms_ok$"))
     app.add_handler(CommandHandler("paid", cmd_paid))
     app.add_handler(CommandHandler("refund", cmd_refund))
